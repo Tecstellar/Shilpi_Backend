@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { timingSafeEqual } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { prisma } from '../lib/prisma.js';
@@ -63,4 +64,39 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       error: { code: 'TOKEN_INVALID', message: 'Invalid or expired authentication token.' },
     });
   }
+};
+
+/**
+ * Server-side administrative API key verification using constant-time comparison.
+ */
+export const authenticateAdmin = (req: Request, res: Response, next: NextFunction): void => {
+  const configuredKey = config.adminApiKey;
+  if (!configuredKey) {
+    res.status(503).json({
+      success: false,
+      error: { code: 'ADMIN_AUTH_UNCONFIGURED', message: 'Admin API authentication is not configured.' },
+    });
+    return;
+  }
+
+  const providedKey = req.headers['x-admin-api-key'];
+  if (typeof providedKey !== 'string' || !providedKey) {
+    res.status(401).json({
+      success: false,
+      error: { code: 'ADMIN_UNAUTHORIZED', message: 'Administrative credentials required.' },
+    });
+    return;
+  }
+
+  const expectedBuf = Buffer.from(configuredKey, 'utf8');
+  const providedBuf = Buffer.from(providedKey, 'utf8');
+  if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
+    res.status(403).json({
+      success: false,
+      error: { code: 'ADMIN_FORBIDDEN', message: 'Invalid administrative credentials.' },
+    });
+    return;
+  }
+
+  next();
 };

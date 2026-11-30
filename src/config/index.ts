@@ -9,6 +9,11 @@ export const config = {
     secret: process.env.JWT_SECRET || 'shilpi_super_secret_jwt_key_development_32chars_min',
     expiresIn: process.env.JWT_EXPIRES_IN || '30d',
   },
+  adminApiKey: process.env.ADMIN_API_KEY || '',
+  allowedOrigins: (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:3001,http://localhost:3002')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
   aws: {
     region: process.env.AWS_REGION || 'ap-south-1',
     accessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
@@ -21,6 +26,7 @@ export const config = {
     templateName: process.env.SMS_TEMPLATE_NAME || 'Login_Verification_OTP',
     senderId: process.env.SMS_SENDER_ID || 'SHILPI',
     devPrefillOtp: process.env.SMS_DEV_PREFILL_OTP || '528143',
+    enableDemoAccount: process.env.ENABLE_DEMO_ACCOUNT === 'true' || process.env.NODE_ENV !== 'production',
   },
   razorpay: {
     keyId: process.env.RAZORPAY_KEY_ID || '',

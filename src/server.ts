@@ -3,21 +3,43 @@ import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import cors from 'cors';
 import helmet from 'helmet';
+import compression from 'compression';
 import pinoHttp from 'pino-http';
 import { config } from './config/index.js';
 import { logger } from './lib/logger.js';
+import { releaseDbConnections } from './lib/prisma.js';
 import { QrPairingManager } from './lib/qrPairing.js';
 import { setQrPairingManager } from './controllers/qrPairingController.js';
+import { clearDiscoveryCache } from './controllers/discoveryController.js';
+import { clearAdminCache } from './controllers/adminController.js';
 import { v1Router } from './routes/v1Router.js';
+import { createRateLimiter } from './middleware/rateLimitMiddleware.js';
 
 const app = express();
 const server = http.createServer(app);
+app.set('trust proxy', 1);
+
+const globalApiLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 300,
+  message: 'Too many API requests from this IP. Please slow down.',
+});
+
+const corsOriginValidator = (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+  // Allow native mobile clients / curl (no Origin header) or explicitly allowlisted web origins
+  if (!origin || config.allowedOrigins.includes(origin)) {
+    callback(null, true);
+    return;
+  }
+  callback(new Error('Origin not allowed by CORS'));
+};
 
 // Security & Middlewares
 app.use(helmet());
-app.use(cors({ origin: '*', credentials: true }));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(compression({ threshold: 512 }));
+app.use(cors({ origin: corsOriginValidator, credentials: true }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Logging middleware
 app.use(
@@ -32,7 +54,7 @@ app.use(
 // Setup Socket.io for Real-time WhatsApp-style QR Pairing & Sync
 const io = new SocketIOServer(server, {
   cors: {
-    origin: '*',
+    origin: corsOriginValidator,
     methods: ['GET', 'POST'],
   },
 });
@@ -55,8 +77,21 @@ app.get('/', (req, res) => {
   });
 });
 
+// Automatically invalidate read caches after successful mutations (POST/PUT/PATCH/DELETE)
+app.use('/api/v1', (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        clearDiscoveryCache();
+        clearAdminCache();
+      }
+    });
+  }
+  next();
+});
+
 // API Routes
-app.use('/api/v1', v1Router);
+app.use('/api/v1', globalApiLimiter, v1Router);
 
 // Fallback 404 Handler
 app.use((req, res) => {
@@ -72,11 +107,12 @@ server.listen(config.port, () => {
   logger.info(`📊 Health endpoint available at http://localhost:${config.port}/api/v1/healthz`);
 });
 
-// Graceful Shutdown Handler (Production Checklist #1)
+// Graceful Shutdown Handler (Production Checklist #1 - Release DB connections)
 const gracefulShutdown = () => {
   logger.info('Received shutdown signal, terminating server gracefully...');
-  server.close(() => {
-    logger.info('HTTP & WebSocket server closed.');
+  server.close(async () => {
+    await releaseDbConnections();
+    logger.info('HTTP, WebSocket & DB pool closed.');
     process.exit(0);
   });
 };

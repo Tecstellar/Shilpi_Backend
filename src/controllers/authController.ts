@@ -140,11 +140,14 @@ export class AuthController {
         { expiresIn: '30d' }
       );
 
-      // Update last login
-      await prisma.user.update({
-        where: { id: existingUser.id },
-        data: { lastLoginAt: new Date() },
-      });
+      // Update last login and delete consumed OTP record immediately (single-use enforcement)
+      await Promise.all([
+        prisma.user.update({
+          where: { id: existingUser.id },
+          data: { lastLoginAt: new Date() },
+        }),
+        prisma.otpVerification.deleteMany({ where: { phone } }),
+      ]);
 
       res.status(200).json({
         success: true,
@@ -191,19 +194,27 @@ export class AuthController {
         packages,
       } = parsed.data;
 
-      // Verify that phone was actually verified in production (demo number always allowed)
+      // Verify that phone was actually verified via OTP within the last 30 minutes (demo allowed only when enabled)
       const digitsOnly = phone.replace(/\D/g, '');
       const isDemo =
-        digitsOnly === '8888888888' ||
-        digitsOnly === '918888888888';
+        config.sms.enableDemoAccount &&
+        (digitsOnly === '8888888888' || digitsOnly === '918888888888');
 
-      if (!isDemo && config.nodeEnv === 'production') {
+      if (!isDemo) {
+        const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
         const verifiedOtp = await prisma.otpVerification.findFirst({
-          where: { phone, isVerified: true },
+          where: {
+            phone,
+            isVerified: true,
+            createdAt: { gte: thirtyMinutesAgo },
+          },
           orderBy: { createdAt: 'desc' },
         });
         if (!verifiedOtp) {
-          res.status(400).json({ success: false, error: { message: 'Phone number has not been verified.' } });
+          res.status(403).json({
+            success: false,
+            error: { message: 'Phone verification expired or missing. Please verify your OTP first.' },
+          });
           return;
         }
       }
@@ -470,6 +481,11 @@ export class AuthController {
 
       logger.warn({ beauticianId, userId, reason, feedback }, 'User requested permanent account deletion');
 
+      const beautician = await prisma.beautician.findUnique({
+        where: { id: beauticianId },
+        select: { id: true, phone: true },
+      });
+
       // Native atomic cascade deletion with 30s timeout safety
       await prisma.$transaction(
         async (tx) => {
@@ -488,6 +504,10 @@ export class AuthController {
           await tx.subscription.deleteMany({ where: { beauticianId } });
           if (userId) {
             await tx.user.deleteMany({ where: { id: userId } });
+          }
+          if (beautician?.phone) {
+            await tx.user.deleteMany({ where: { phone: beautician.phone } });
+            await tx.otpVerification.deleteMany({ where: { phone: beautician.phone } });
           }
           await tx.beautician.deleteMany({ where: { id: beauticianId } });
         },

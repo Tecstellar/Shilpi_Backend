@@ -8,6 +8,7 @@ const CreateGallerySchema = z.object({
   place: z.string().trim().max(120).optional().nullable(),
   bookingId: z.string().uuid().optional().nullable(),
   imageUrl: z.string().max(5_000_000).optional().default(''),
+  thumbnailUrl: z.string().max(1_000_000).optional().nullable(),
   extraImages: z.array(z.string().max(5_000_000)).max(4, 'Maximum 5 photos allowed per look').optional().default([]),
   caption: z.string().trim().max(2000).optional().nullable(),
   instagramHandle: z.string().trim().max(100).optional().nullable(),
@@ -19,6 +20,7 @@ const UpdateGallerySchema = z.object({
   title: z.string().trim().min(1).max(150).optional(),
   place: z.string().trim().max(120).optional().nullable(),
   imageUrl: z.string().max(5_000_000).optional(),
+  thumbnailUrl: z.string().max(1_000_000).optional().nullable(),
   extraImages: z.array(z.string().max(5_000_000)).max(4, 'Maximum 5 photos allowed per look').optional(),
   caption: z.string().trim().max(2000).optional().nullable(),
   instagramHandle: z.string().trim().max(100).optional().nullable(),
@@ -136,7 +138,10 @@ export class GalleryController {
 
       res.status(200).json({
         success: true,
-        data: looks,
+        data: looks.map((l) => ({
+          ...l,
+          thumbUrl: l.thumbnailUrl || l.imageUrl,
+        })),
         streaks,
       });
     } catch (error: any) {
@@ -165,6 +170,7 @@ export class GalleryController {
         place,
         bookingId,
         imageUrl,
+        thumbnailUrl,
         extraImages,
         caption,
         instagramHandle,
@@ -199,6 +205,7 @@ export class GalleryController {
           title,
           place: place || null,
           imageUrl: imageUrl || '',
+          thumbnailUrl: thumbnailUrl || null,
           extraImages: extraImages.filter(Boolean).slice(0, 4),
           caption: caption || null,
           instagramHandle: instagramHandle || null,

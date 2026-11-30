@@ -10,20 +10,29 @@ import { HealthController } from '../controllers/healthController.js';
 import { PackageController } from '../controllers/packageController.js';
 import { ReminderController } from '../controllers/reminderController.js';
 import { DiscoveryController } from '../controllers/discoveryController.js';
-import { authenticateToken } from '../middleware/authMiddleware.js';
+import { AdminController } from '../controllers/adminController.js';
+import { authenticateToken, authenticateAdmin } from '../middleware/authMiddleware.js';
+import { createRateLimiter } from '../middleware/rateLimitMiddleware.js';
+
+const authActionLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  message: 'Too many authentication attempts. Please wait 15 minutes and try again.',
+});
 
 export const v1Router = Router();
 
 // 1. Healthcheck (Checklist #8)
 v1Router.get('/healthz', HealthController.check);
 
-// 1.1 Public Customer Discovery: Find Nearest Beautician
+// 1.1 Public Customer Discovery: Find Nearest Beautician & Lightweight Summary
+v1Router.get('/discovery/summary', DiscoveryController.getSummary);
 v1Router.get('/discovery/beauticians', DiscoveryController.getNearestBeauticians);
 
 // 2. Authentication & Verification
 v1Router.post('/auth/otp/send', AuthController.sendOtp);
-v1Router.post('/auth/otp/verify', AuthController.verifyOtp);
-v1Router.post('/auth/register', AuthController.register);
+v1Router.post('/auth/otp/verify', authActionLimiter, AuthController.verifyOtp);
+v1Router.post('/auth/register', authActionLimiter, AuthController.register);
 v1Router.get('/auth/me', authenticateToken, AuthController.me);
 v1Router.patch('/auth/me', authenticateToken, AuthController.updateMe);
 v1Router.delete('/auth/account', authenticateToken, AuthController.deleteAccount);
@@ -73,3 +82,11 @@ v1Router.get('/packages', authenticateToken, PackageController.list);
 v1Router.post('/packages', authenticateToken, PackageController.create);
 v1Router.patch('/packages/:id', authenticateToken, PackageController.update);
 v1Router.delete('/packages/:id', authenticateToken, PackageController.remove);
+
+// 11. Shilpi Operations Console & Admin Dashboard Endpoints (Protected by Admin Auth)
+v1Router.get('/admin/founder-metrics', authenticateAdmin, AdminController.getFounderMetrics);
+v1Router.get('/admin/shops', authenticateAdmin, AdminController.getShops);
+v1Router.get('/admin/bookings', authenticateAdmin, AdminController.getBookings);
+v1Router.get('/admin/incomplete-signups', authenticateAdmin, AdminController.getIncompleteSignups);
+v1Router.delete('/admin/incomplete-signups/:id', authenticateAdmin, AdminController.deleteIncompleteSignup);
+v1Router.get('/admin/activity-logs', authenticateAdmin, AdminController.getActivityLogs);

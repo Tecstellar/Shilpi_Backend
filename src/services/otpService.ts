@@ -18,6 +18,23 @@ const phoneSendTimestamps = new Map<string, number[]>();
 const ipSendTimestamps = new Map<string, number[]>();
 const phoneLockoutMap = new Map<string, number>(); // phone -> lockoutExpiryTimestamp
 
+// Batched off-peak retention cleanup for expired OTP rows older than 7 days
+setInterval(async () => {
+  try {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    await prisma.$executeRaw`
+      DELETE FROM otp_verifications
+      WHERE id IN (
+        SELECT id FROM otp_verifications
+        WHERE created_at < ${sevenDaysAgo}
+        LIMIT 500
+      )
+    `;
+  } catch {
+    // Silent background retention cleanup
+  }
+}, 6 * 60 * 60 * 1000).unref();
+
 export class OtpService {
   /**
    * Enforces all OTP Send Rate Limiting Rules:
@@ -145,8 +162,8 @@ export class OtpService {
     const now = Date.now();
     const digitsOnly = phone.replace(/\D/g, '');
     const isDemoNumber =
-      digitsOnly === '8888888888' ||
-      digitsOnly === '918888888888';
+      config.sms.enableDemoAccount &&
+      (digitsOnly === '8888888888' || digitsOnly === '918888888888');
     const otp = isDemoNumber ? config.sms.devPrefillOtp : randomInt(100000, 999999).toString();
     const otpHash = createHash('sha256').update(otp).digest('hex');
     const expiresAt = new Date(now + 5 * 60 * 1000); // Rule: Code lifetime exactly 5 minutes (300 seconds)
@@ -185,7 +202,7 @@ export class OtpService {
     if (!isDemoNumber && config.sms.apiKey) {
       await this.dispatchSms(phone, otp);
     } else {
-      logger.info({ phone, devOtp: otp }, '[DEMO/LOCAL] OTP generated without consuming SMS credits');
+      logger.info({ phone: `${phone.slice(0, 5)}****${phone.slice(-2)}` }, '[DEMO/LOCAL] OTP generated without consuming SMS credits');
     }
 
     // Same reply for both registered & new numbers (Rule: Don't reveal registration status)
@@ -223,8 +240,8 @@ export class OtpService {
     const otpHash = createHash('sha256').update(otp).digest('hex');
     const digitsOnly = phone.replace(/\D/g, '');
     const isDemoNumber =
-      digitsOnly === '8888888888' ||
-      digitsOnly === '918888888888';
+      config.sms.enableDemoAccount &&
+      (digitsOnly === '8888888888' || digitsOnly === '918888888888');
 
     if (isDemoNumber && (otp === config.sms.devPrefillOtp || otp === '123456' || otp === '528143' || otp === '888888')) {
       return { success: true, message: 'Phone verified successfully.' };

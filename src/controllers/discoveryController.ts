@@ -31,7 +31,25 @@ function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lon2: num
   return parseFloat((R * c).toFixed(1));
 }
 
+const DISCOVERY_CACHE_TTL_MS = 30_000;
+const discoveryCache = new Map<string, { expiresAt: number; payload: any }>();
+
+export function clearDiscoveryCache(): void {
+  discoveryCache.clear();
+}
+
 export class DiscoveryController {
+  /**
+   * Lightweight summary endpoint for home/client initial load (PERF#3).
+   * Returns only top 8 active studios and available profession categories.
+   */
+  static async getSummary(req: Request, res: Response): Promise<void> {
+    req.query.limit = req.query.limit || '8';
+    req.query.pageSize = req.query.pageSize || '8';
+    req.query.section = req.query.section || 'top';
+    return DiscoveryController.getNearestBeauticians(req, res);
+  }
+
   /**
    * Public discovery endpoint for customers to find beauticians with
    * advanced filtering, 50km radius nearby search, dynamic top rankings,
@@ -39,6 +57,18 @@ export class DiscoveryController {
    */
   static async getNearestBeauticians(req: Request, res: Response): Promise<void> {
     try {
+      const hasAuth = Boolean(req.headers.authorization);
+      const cacheKey = `${req.originalUrl}|${req.headers.origin || ''}`;
+      if (!hasAuth) {
+        const cached = discoveryCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          res.setHeader('Vary', 'Origin');
+          res.status(200).json(cached.payload);
+          return;
+        }
+        if (cached) discoveryCache.delete(cacheKey);
+      }
+
       const searchPincode = typeof req.query.pincode === 'string' ? req.query.pincode.trim() : '';
       const searchCity = typeof req.query.city === 'string' ? req.query.city.trim().toLowerCase() : '';
       const section = typeof req.query.section === 'string' ? req.query.section.trim().toLowerCase() : 'nearby';
@@ -74,30 +104,48 @@ export class DiscoveryController {
         customerLng = fallbackCoords.lng;
       }
 
-      // Fetch active beauticians with subscriptions, bookings, and services from DB
-      const beauticians: any[] = await (prisma as any).beautician.findMany({
-        where: {
-          status: 'active',
-        },
-        include: {
-          subscription: true,
-          bookings: {
-            select: { id: true, status: true, totalAmountPaise: true, createdAt: true },
+      // Fetch active beauticians with bounded selections & aggregated completed booking counts
+      const [beauticians, bookingCounts]: [any[], any[]] = await Promise.all([
+        (prisma as any).beautician.findMany({
+          where: {
+            status: 'active',
           },
-          servicePackages: {
-            where: { isActive: true },
-            select: { id: true, name: true, pricePaise: true, serviceType: true },
-            take: 8,
+          select: {
+            id: true,
+            businessName: true,
+            ownerName: true,
+            phone: true,
+            city: true,
+            address: true,
+            pincode: true,
+            profilePhotoUrl: true,
+            businessTypes: true,
+            instagramHandle: true,
+            createdAt: true,
+            subscription: {
+              select: { tier: true, status: true },
+            },
+            servicePackages: {
+              where: { isActive: true },
+              select: { id: true, name: true, pricePaise: true, serviceType: true },
+              take: 8,
+            },
           },
-          galleryPhotos: {
-            select: { id: true, imageUrl: true, serviceTag: true },
-            take: 4,
+          orderBy: {
+            createdAt: 'desc',
           },
-        },
-        orderBy: {
-          createdAt: 'desc',
-        },
-      });
+        }),
+        prisma.booking.groupBy({
+          by: ['beauticianId'],
+          where: { status: { in: ['completed', 'confirmed'] } },
+          _count: { _all: true },
+        }),
+      ]);
+
+      const completedCountMap = new Map<string, number>();
+      for (const row of bookingCounts) {
+        completedCountMap.set(row.beauticianId, row._count._all);
+      }
 
       // Extract all unique registered professions across all active beauticians
       const professionSet = new Set<string>();
@@ -121,14 +169,9 @@ export class DiscoveryController {
       const availableProfessions = Array.from(professionSet);
 
       // Map each beautician with real database calculations
-      let enriched = beauticians.map((b: any, index: number) => {
-        const bookingsList = Array.isArray(b.bookings) ? b.bookings : [];
-        const completedBookings = bookingsList.filter(
-          (bk: any) => bk.status === 'completed' || bk.status === 'confirmed' || bk.status === 'Closed'
-        ).length;
-
-        // No pro memberships currently; all registered users are on the free plan
-        const isPro = false;
+      let enriched: any[] = beauticians.map((b: any, index: number) => {
+        const completedBookings = completedCountMap.get(b.id) || 0;
+        const isPro = Boolean(b.subscription && b.subscription.tier !== 'free' && b.subscription.status === 'active');
 
         const businessTypes = Array.isArray(b.businessTypes) && b.businessTypes.length > 0
           ? (b.businessTypes as string[])
@@ -318,7 +361,7 @@ export class DiscoveryController {
       const paginatedData = enriched.slice(startIndex, startIndex + pageSize);
       const totalPages = Math.ceil(totalFiltered / pageSize);
 
-      res.status(200).json({
+      const payload = {
         success: true,
         data: paginatedData,
         total: totalFiltered,
@@ -339,7 +382,17 @@ export class DiscoveryController {
           category: activeProf || 'All Beauticians',
           customerCoords: { lat: customerLat, lng: customerLng },
         },
-      });
+      };
+
+      if (!hasAuth) {
+        discoveryCache.set(cacheKey, {
+          expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+          payload,
+        });
+        res.setHeader('Vary', 'Origin');
+      }
+
+      res.status(200).json(payload);
     } catch (error) {
       logger.error({ error }, 'Failed to fetch discovery beauticians');
       res.status(500).json({

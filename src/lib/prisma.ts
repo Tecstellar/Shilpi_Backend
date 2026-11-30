@@ -23,3 +23,21 @@ if (process.env.NODE_ENV !== 'production') {
 prisma.$on('error', (e: any) => {
   logger.error({ error: e }, 'Database error occurred');
 });
+
+/**
+ * Shared helper for background/standalone scripts to guarantee DB connection release.
+ */
+export async function withDbTask<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } finally {
+    await prisma.$disconnect().catch(() => {});
+  }
+}
+
+/**
+ * Cleanly release all Prisma pool connections during server shutdown.
+ */
+export async function releaseDbConnections(): Promise<void> {
+  await prisma.$disconnect().catch(() => {});
+}

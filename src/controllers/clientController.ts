@@ -213,7 +213,13 @@ export class ClientController {
         if (key) phoneMap.set(key, { id: c.id, name: c.name });
       }
 
-      const imported: any[] = [];
+      const toCreate: Array<{
+        beauticianId: string;
+        name: string;
+        phone: string;
+        notes: string | null;
+        isActive: boolean;
+      }> = [];
       const skippedDuplicates: { name: string; phone: string; existingName: string; message: string }[] = [];
       const skippedInvalid: { name: string; phone: string; reason: string }[] = [];
 
@@ -242,19 +248,23 @@ export class ClientController {
         }
 
         const formattedPhone = formatStoredPhone(rawPhone);
-        const created = await prisma.client.create({
-          data: {
-            beauticianId,
-            name: cleanName,
-            phone: formattedPhone,
-            notes: contact.notes?.trim() || null,
-            isActive: true,
-          },
+        phoneMap.set(key, { id: '', name: cleanName });
+        toCreate.push({
+          beauticianId,
+          name: cleanName,
+          phone: formattedPhone,
+          notes: contact.notes?.trim() || null,
+          isActive: true,
         });
-
-        phoneMap.set(key, { id: created.id, name: created.name });
-        imported.push(created);
       }
+
+      const imported =
+        toCreate.length > 0
+          ? await prisma.client.createManyAndReturn({
+              data: toCreate,
+              skipDuplicates: true,
+            })
+          : [];
 
       res.status(201).json({
         success: true,
