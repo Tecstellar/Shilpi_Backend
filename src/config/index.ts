@@ -10,7 +10,10 @@ export const config = {
     expiresIn: process.env.JWT_EXPIRES_IN || '30d',
   },
   adminApiKey: process.env.ADMIN_API_KEY || '',
-  allowedOrigins: (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:3001,http://localhost:3002')
+  allowedOrigins: (
+    process.env.ALLOWED_ORIGINS ||
+    'http://localhost:3000,http://localhost:3001,http://localhost:3002,https://shilpi-web.vercel.app,https://shilpi-dashboard.vercel.app,https://shilpiapp.com,https://www.shilpiapp.com,https://web.shilpiapp.com'
+  )
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean),

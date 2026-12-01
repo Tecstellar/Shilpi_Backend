@@ -25,13 +25,25 @@ const globalApiLimiter = createRateLimiter({
   message: 'Too many API requests from this IP. Please slow down.',
 });
 
+const TRUSTED_ORIGIN_PATTERNS = [
+  /^http:\/\/localhost:\d+$/,
+  /^http:\/\/127\.0\.0\.1:\d+$/,
+  /^https:\/\/shilpi(-[a-z0-9-]+)?\.vercel\.app$/i,
+  /^https:\/\/([a-z0-9-]+\.)?shilpiapp\.com$/i,
+];
+
 const corsOriginValidator = (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-  // Allow native mobile clients / curl (no Origin header) or explicitly allowlisted web origins
-  if (!origin || config.allowedOrigins.includes(origin)) {
+  // Allow native mobile clients / curl (no Origin header), explicitly allowlisted origins, or trusted Shilpi hosts
+  if (
+    !origin ||
+    config.allowedOrigins.includes('*') ||
+    config.allowedOrigins.includes(origin) ||
+    TRUSTED_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin))
+  ) {
     callback(null, true);
     return;
   }
-  callback(new Error('Origin not allowed by CORS'));
+  callback(null, false);
 };
 
 // Security & Middlewares
