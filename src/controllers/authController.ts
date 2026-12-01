@@ -483,12 +483,41 @@ export class AuthController {
 
       const beautician = await prisma.beautician.findUnique({
         where: { id: beauticianId },
-        select: { id: true, phone: true },
+        select: {
+          id: true,
+          phone: true,
+          businessName: true,
+          ownerName: true,
+          city: true,
+          state: true,
+          createdAt: true,
+          subscription: { select: { tier: true } },
+          _count: { select: { bookings: true, clients: true } },
+        },
       });
 
       // Native atomic cascade deletion with 30s timeout safety
       await prisma.$transaction(
         async (tx) => {
+          if (beautician) {
+            await tx.accountDeletionLog.create({
+              data: {
+                beauticianId: beautician.id,
+                businessName: beautician.businessName,
+                ownerName: beautician.ownerName,
+                phone: beautician.phone,
+                city: beautician.city || null,
+                state: beautician.state || null,
+                planTier: beautician.subscription?.tier || 'free',
+                totalOrders: beautician._count.bookings,
+                totalClients: beautician._count.clients,
+                deletedBy: 'Self (App Settings)',
+                reason: reason ? String(reason).slice(0, 500) : null,
+                feedback: feedback ? String(feedback).slice(0, 1000) : null,
+                signedUpAt: beautician.createdAt,
+              },
+            });
+          }
           // Clean up child relations and cascade delete the beautician studio
           await tx.bookingItem.deleteMany({ where: { booking: { beauticianId } } });
           await tx.payment.deleteMany({ where: { booking: { beauticianId } } });

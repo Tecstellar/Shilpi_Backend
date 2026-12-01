@@ -125,6 +125,7 @@ model Beautician {
   deviceTokens    DeviceToken[]
 
   @@index([status])
+  @@index([city])
   @@index([createdAt])
   @@index([status, createdAt])
   @@map("beauticians")
@@ -407,5 +408,126 @@ model AuditLog {
   user         User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([beauticianId, timestamp])
+  @@index([timestamp])
   @@map("audit_logs")
+}
+
+// 16. Account Deletion Audit Logs (Persisted beyond cascade delete)
+model AccountDeletionLog {
+  id           String    @id @default(uuid()) @db.Uuid
+  beauticianId String?   @map("beautician_id") @db.Uuid
+  businessName String    @map("business_name") @db.VarChar(150)
+  ownerName    String    @map("owner_name") @db.VarChar(100)
+  phone        String    @db.VarChar(20)
+  city         String?   @db.VarChar(50)
+  state        String?   @db.VarChar(50)
+  planTier     String    @default("free") @map("plan_tier") @db.VarChar(30)
+  totalOrders  Int       @default(0) @map("total_orders")
+  totalClients Int       @default(0) @map("total_clients")
+  deletedBy    String    @default("Self (App Settings)") @map("deleted_by") @db.VarChar(40)
+  reason       String?   @db.Text
+  feedback     String?   @db.Text
+  signedUpAt   DateTime? @map("signed_up_at")
+  deletedAt    DateTime  @default(now()) @map("deleted_at")
+
+  @@index([deletedAt])
+  @@map("account_deletion_logs")
+}
+
+// 17. Mobile App Screen & Interaction Telemetry Events
+model AppTelemetryEvent {
+  id           String   @id @default(uuid()) @db.Uuid
+  beauticianId String?  @map("beautician_id") @db.Uuid
+  deviceId     String?  @map("device_id") @db.VarChar(80)
+  platform     String   @db.VarChar(20)
+  appVersion   String   @default("1.0.0") @map("app_version") @db.VarChar(30)
+  screenName   String   @map("screen_name") @db.VarChar(80)
+  actionName   String   @default("screen_view") @map("action_name") @db.VarChar(80)
+  batteryPct   Int?     @map("battery_pct") @db.SmallInt
+  isCharging   Boolean? @map("is_charging")
+  networkType  String?  @map("network_type") @db.VarChar(30)
+  latencyMs    Int?     @map("latency_ms")
+  deviceModel  String?  @map("device_model") @db.VarChar(80)
+  osVersion    String?  @map("os_version") @db.VarChar(40)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([screenName, createdAt])
+  @@index([beauticianId])
+  @@map("app_telemetry_events")
+}
+
+// 18. Mobile App Runtime Crash & Bug Reports
+model AppBugReport {
+  id           String   @id @default(uuid()) @db.Uuid
+  beauticianId String?  @map("beautician_id") @db.Uuid
+  shopName     String?  @map("shop_name") @db.VarChar(150)
+  ownerPhone   String?  @map("owner_phone") @db.VarChar(20)
+  platform     String   @db.VarChar(20)
+  appVersion   String   @default("1.0.0") @map("app_version") @db.VarChar(30)
+  screenName   String   @map("screen_name") @db.VarChar(80)
+  severity     String   @default("medium") @db.VarChar(20)
+  errorMessage String   @map("error_message") @db.Text
+  stackTrace   String?  @map("stack_trace") @db.Text
+  status       String   @default("Open") @db.VarChar(30)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([status, createdAt])
+  @@index([createdAt])
+  @@map("app_bug_reports")
+}
+
+// 19. Admin Operations Console Users (Persistent Auth & RBAC)
+model AdminConsoleUser {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String    @db.VarChar(120)
+  email        String    @unique @db.VarChar(150)
+  passwordHash String    @map("password_hash") @db.VarChar(255)
+  role         String    @default("Staff") @db.VarChar(30)
+  accessLevel  String    @default("Full Access") @map("access_level") @db.VarChar(40)
+  permissions  String[]  @default([])
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@map("admin_console_users")
+}
+
+// 20. Daily Ad Spend Ledger
+model AdSpendLog {
+  dateIso        String   @id @map("date_iso") @db.VarChar(10)
+  amountSpentInr Int      @default(0) @map("amount_spent_inr")
+  notes          String?  @db.Text
+  updatedBy      String?  @map("updated_by") @db.VarChar(150)
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("ad_spend_logs")
+}
+
+// 21. Merchant Call Tracking & CRM Outreach Logs
+model MerchantCallLog {
+  id              String   @id @default(uuid()) @db.Uuid
+  beauticianId    String?  @map("beautician_id") @db.Uuid
+  shopName        String   @map("shop_name") @db.VarChar(150)
+  shopPhone       String   @map("shop_phone") @db.VarChar(20)
+  employeeEmail   String   @map("employee_email") @db.VarChar(150)
+  employeeName    String   @map("employee_name") @db.VarChar(120)
+  callStatus      String   @map("call_status") @db.VarChar(30)
+  responseType    String?  @map("response_type") @db.VarChar(30)
+  howHeard        String?  @map("how_heard") @db.VarChar(120)
+  demoStatus      String?  @map("demo_status") @db.VarChar(60)
+  serviceDoing    String?  @map("service_doing") @db.VarChar(180)
+  feedback        String?  @db.Text
+  notes           String?  @db.Text
+  durationSeconds Int      @default(0) @map("duration_seconds")
+  responseDate    String   @map("response_date") @db.VarChar(20)
+  followUpDate    String?  @map("follow_up_date") @db.VarChar(20)
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([employeeEmail])
+  @@index([beauticianId])
+  @@index([responseDate])
+  @@map("merchant_call_logs")
 }

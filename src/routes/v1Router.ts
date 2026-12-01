@@ -11,6 +11,8 @@ import { PackageController } from '../controllers/packageController.js';
 import { ReminderController } from '../controllers/reminderController.js';
 import { DiscoveryController } from '../controllers/discoveryController.js';
 import { AdminController } from '../controllers/adminController.js';
+import { ConsoleOperationsController } from '../controllers/consoleOperationsController.js';
+import { TelemetryController } from '../controllers/telemetryController.js';
 import { authenticateToken, authenticateAdmin } from '../middleware/authMiddleware.js';
 import { createRateLimiter } from '../middleware/rateLimitMiddleware.js';
 
@@ -83,10 +85,33 @@ v1Router.post('/packages', authenticateToken, PackageController.create);
 v1Router.patch('/packages/:id', authenticateToken, PackageController.update);
 v1Router.delete('/packages/:id', authenticateToken, PackageController.remove);
 
-// 11. Shilpi Operations Console & Admin Dashboard Endpoints (Protected by Admin Auth)
+// 11. Mobile Telemetry & Crash Reporting
+v1Router.post('/telemetry/event', TelemetryController.recordEvent);
+v1Router.post('/telemetry/bug', TelemetryController.recordBug);
+
+// 12. Shilpi Operations Console & Admin Dashboard Endpoints (Protected by Admin Auth)
+v1Router.get('/admin/bootstrap', authenticateAdmin, AdminController.getBootstrap);
 v1Router.get('/admin/founder-metrics', authenticateAdmin, AdminController.getFounderMetrics);
 v1Router.get('/admin/shops', authenticateAdmin, AdminController.getShops);
+v1Router.get('/admin/shops/:id/details', authenticateAdmin, AdminController.getShopDetails);
 v1Router.get('/admin/bookings', authenticateAdmin, AdminController.getBookings);
 v1Router.get('/admin/incomplete-signups', authenticateAdmin, AdminController.getIncompleteSignups);
 v1Router.delete('/admin/incomplete-signups/:id', authenticateAdmin, AdminController.deleteIncompleteSignup);
+v1Router.get('/admin/deleted-users', authenticateAdmin, AdminController.getDeletedUsers);
 v1Router.get('/admin/activity-logs', authenticateAdmin, AdminController.getActivityLogs);
+v1Router.get('/admin/telemetry', authenticateAdmin, AdminController.getTouchTelemetry);
+v1Router.get('/admin/app-bugs', authenticateAdmin, AdminController.getAppBugs);
+v1Router.patch('/admin/app-bugs/:id', authenticateAdmin, AdminController.updateAppBugStatus);
+
+// 13. Console Users, Ad Spend Ledger, Call Logs, and Subscription Management
+v1Router.get('/admin/console-users', authenticateAdmin, ConsoleOperationsController.listConsoleUsers);
+v1Router.post('/admin/console-users', authenticateAdmin, ConsoleOperationsController.createConsoleUser);
+v1Router.post('/admin/console-users/reset-password', authenticateAdmin, ConsoleOperationsController.resetConsolePassword);
+v1Router.post('/admin/console-auth/verify', authenticateAdmin, ConsoleOperationsController.verifyConsoleLogin);
+v1Router.get('/admin/ad-spend', authenticateAdmin, ConsoleOperationsController.listAdSpend);
+v1Router.put('/admin/ad-spend', authenticateAdmin, ConsoleOperationsController.upsertAdSpend);
+v1Router.get('/admin/call-logs', authenticateAdmin, ConsoleOperationsController.listCallLogs);
+v1Router.post('/admin/call-logs', authenticateAdmin, ConsoleOperationsController.createCallLog);
+v1Router.patch('/admin/shops/:id/subscription', authenticateAdmin, ConsoleOperationsController.upgradeShopSubscription);
+v1Router.patch('/admin/shops/:id', authenticateAdmin, ConsoleOperationsController.updateShopProfile);
+v1Router.delete('/admin/shops/:id', authenticateAdmin, ConsoleOperationsController.deleteShopAccount);

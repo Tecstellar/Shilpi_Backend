@@ -11,7 +11,7 @@ import { releaseDbConnections } from './lib/prisma.js';
 import { QrPairingManager } from './lib/qrPairing.js';
 import { setQrPairingManager } from './controllers/qrPairingController.js';
 import { clearDiscoveryCache } from './controllers/discoveryController.js';
-import { clearAdminCache } from './controllers/adminController.js';
+import { clearAdminCache, warmAdminCaches } from './controllers/adminController.js';
 import { v1Router } from './routes/v1Router.js';
 import { createRateLimiter } from './middleware/rateLimitMiddleware.js';
 
@@ -105,6 +105,7 @@ app.use((req, res) => {
 server.listen(config.port, () => {
   logger.info(`🚀 SHILPI Node.js TypeScript API & WebSocket Server active on port ${config.port}`);
   logger.info(`📊 Health endpoint available at http://localhost:${config.port}/api/v1/healthz`);
+  void warmAdminCaches();
 });
 
 // Graceful Shutdown Handler (Production Checklist #1 - Release DB connections)
