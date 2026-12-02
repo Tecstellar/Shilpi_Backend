@@ -25,7 +25,38 @@ import {
 
 const InitiatePayuSchema = z.object({
   planMonths: z.union([z.literal(3), z.literal(6), z.literal(12)]),
+  returnUrl: z.string().trim().max(256).optional(),
 });
+
+const PAYU_HTML_CSP =
+  "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://secure.payu.in https://test.payu.in;";
+
+function sendPayuHtml(res: Response, statusCode: number, html: string): void {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', PAYU_HTML_CSP);
+  res.status(statusCode).type('html').send(html);
+}
+
+function sanitizeAppReturnUrl(raw?: unknown): string {
+  const candidate = String(raw || '').trim();
+  if (
+    candidate &&
+    candidate.length <= 256 &&
+    /^(shilpi|exp|exps):\/\/[^\s"'<>]+$/i.test(candidate)
+  ) {
+    return candidate;
+  }
+  return 'shilpi://subscription/result';
+}
+
+function buildPayuResultDeepLink(baseReturnUrl: string, txnid?: string, success?: boolean): string {
+  const base = sanitizeAppReturnUrl(baseReturnUrl);
+  if (!txnid) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}txnid=${encodeURIComponent(txnid)}&status=${success ? 'success' : 'failed'}`;
+}
 
 function escapeHtml(raw: string): string {
   return String(raw || '')
@@ -104,14 +135,15 @@ function renderCallbackResultHtml(params: {
   mihpayid?: string;
   amountInr?: string;
   validUntil?: string;
+  returnUrl?: string;
 }): string {
   const accent = params.success ? '#16a34a' : '#dc2626';
   const badge = params.success ? 'PAYMENT VERIFIED' : 'PAYMENT NOT COMPLETED';
-  const deepLinkUrl = params.txnid
-    ? `shilpi://subscription/result?txnid=${encodeURIComponent(params.txnid)}&status=${
-        params.success ? 'success' : 'failed'
-      }`
-    : 'shilpi://subscription/result';
+  const deepLinkUrl = buildPayuResultDeepLink(
+    params.returnUrl || 'shilpi://subscription/result',
+    params.txnid,
+    params.success
+  );
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -267,6 +299,8 @@ export class SubscriptionController {
       const gstInr = Math.round(plan.totalInr - plan.totalInr / 1.18);
       const gstPaise = BigInt(gstInr * 100);
 
+      const safeReturnUrl = sanitizeAppReturnUrl(parsed.data.returnUrl);
+
       if (!recentPending) {
         await prisma.subscriptionTransaction.create({
           data: {
@@ -278,7 +312,13 @@ export class SubscriptionController {
             amountInr,
             gstPaise,
             status: 'pending',
+            rawResponse: { returnUrl: safeReturnUrl },
           },
+        });
+      } else if (safeReturnUrl !== 'shilpi://subscription/result') {
+        await prisma.subscriptionTransaction.update({
+          where: { id: recentPending.id },
+          data: { rawResponse: { returnUrl: safeReturnUrl } },
         });
       }
 
@@ -316,30 +356,28 @@ export class SubscriptionController {
       const verified = verifyPayuCheckoutToken(token);
 
       if (!verified || verified.txnid !== txnid) {
-        res
-          .status(403)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Session Expired',
-              subtitle: 'This checkout link has expired. Please start payment again from the Shilpi app.',
-            })
-          );
+        sendPayuHtml(
+          res,
+          403,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Session Expired',
+            subtitle: 'This checkout link has expired. Please start payment again from the Shilpi app.',
+          })
+        );
         return;
       }
 
       if (!config.payu.merchantKey || !config.payu.merchantSalt) {
-        res
-          .status(503)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'PayU Not Configured',
-              subtitle: 'PayU gateway keys are missing on the server.',
-            })
-          );
+        sendPayuHtml(
+          res,
+          503,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'PayU Not Configured',
+            subtitle: 'PayU gateway keys are missing on the server.',
+          })
+        );
         return;
       }
 
@@ -355,22 +393,19 @@ export class SubscriptionController {
       });
 
       if (!tx || tx.beauticianId !== verified.beauticianId) {
-        res
-          .status(404)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Order Not Found',
-              subtitle: 'Unable to find this subscription payment request.',
-            })
-          );
+        sendPayuHtml(
+          res,
+          404,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Order Not Found',
+            subtitle: 'Unable to find this subscription payment request.',
+          })
+        );
         return;
       }
 
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('X-Frame-Options', 'DENY');
+      const savedReturnUrl = (tx.rawResponse as any)?.returnUrl;
 
       if (tx.status === 'success') {
         const endStr = tx.periodEnd
@@ -380,35 +415,35 @@ export class SubscriptionController {
               year: 'numeric',
             })
           : undefined;
-        res
-          .status(200)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: true,
-              title: 'Already Paid',
-              subtitle: 'Your Shilpi Pro subscription is already active.',
-              txnid: tx.txnid,
-              mihpayid: tx.mihpayid || undefined,
-              amountInr: tx.amountInr,
-              validUntil: endStr,
-            })
-          );
+        sendPayuHtml(
+          res,
+          200,
+          renderCallbackResultHtml({
+            success: true,
+            title: 'Already Paid',
+            subtitle: 'Your Shilpi Pro subscription is already active.',
+            txnid: tx.txnid,
+            mihpayid: tx.mihpayid || undefined,
+            amountInr: tx.amountInr,
+            validUntil: endStr,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
       if (tx.status !== 'pending') {
-        res
-          .status(410)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Checkout Link Closed',
-              subtitle: 'This payment session has already closed. Please start a fresh checkout in Shilpi.',
-              txnid: tx.txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          410,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Checkout Link Closed',
+            subtitle: 'This payment session has already closed. Please start a fresh checkout in Shilpi.',
+            txnid: tx.txnid,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
@@ -441,11 +476,6 @@ export class SubscriptionController {
       const baseUrl = resolvePublicBaseUrl(req);
       const callbackUrl = `${baseUrl}/api/v1/subscriptions/payu/callback`;
 
-      res.setHeader(
-        'Content-Security-Policy',
-        "default-src 'self' 'unsafe-inline'; form-action 'self' https://secure.payu.in https://test.payu.in;"
-      );
-
       const html = renderAutoSubmitCheckoutHtml({
         actionUrl: getPayuActionUrl(),
         planLabel: productinfo,
@@ -466,27 +496,23 @@ export class SubscriptionController {
         },
       });
 
-      res.status(200).type('html').send(html);
+      sendPayuHtml(res, 200, html);
     } catch (error) {
       logger.error({ error }, 'Serve PayU checkout page failed');
-      res
-        .status(500)
-        .type('html')
-        .send(
-          renderCallbackResultHtml({
-            success: false,
-            title: 'Checkout Error',
-            subtitle: 'Could not prepare the PayU payment page. Please try again from Shilpi.',
-          })
-        );
+      sendPayuHtml(
+        res,
+        500,
+        renderCallbackResultHtml({
+          success: false,
+          title: 'Checkout Error',
+          subtitle: 'Could not prepare the PayU payment page. Please try again from Shilpi.',
+        })
+      );
     }
   }
 
   static async handlePayuCallback(req: Request, res: Response): Promise<void> {
     try {
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('X-Frame-Options', 'DENY');
       await ensurePayuTransactionTable();
       const payload = req.method === 'GET' ? req.query : req.body || {};
 
@@ -501,16 +527,15 @@ export class SubscriptionController {
       const errorMessage = String(payload.error_Message || payload.field9 || '').trim();
 
       if (!txnid) {
-        res
-          .status(400)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Invalid Payment Callback',
-              subtitle: 'Missing transaction reference. Please return to the Shilpi app.',
-            })
-          );
+        sendPayuHtml(
+          res,
+          400,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Invalid Payment Callback',
+            subtitle: 'Missing transaction reference. Please return to the Shilpi app.',
+          })
+        );
         return;
       }
 
@@ -519,19 +544,20 @@ export class SubscriptionController {
       });
 
       if (!existing) {
-        res
-          .status(404)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Transaction Not Found',
-              subtitle: 'This payment reference was not found in Shilpi.',
-              txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          404,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Transaction Not Found',
+            subtitle: 'This payment reference was not found in Shilpi.',
+            txnid,
+          })
+        );
         return;
       }
+
+      const savedReturnUrl = (existing.rawResponse as any)?.returnUrl;
 
       if (req.method === 'GET') {
         const endStr = existing.periodEnd
@@ -541,36 +567,39 @@ export class SubscriptionController {
               year: 'numeric',
             })
           : undefined;
-        res
-          .status(200)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: existing.status === 'success',
-              title:
-                existing.status === 'success'
-                  ? 'Shilpi Pro Activated!'
-                  : 'Payment Pending or Failed',
-              subtitle:
-                existing.status === 'success'
-                  ? 'Your payment has been confirmed and your Pro plan is active.'
-                  : existing.errorMessage || 'Please check status in the Shilpi app.',
-              txnid: existing.txnid,
-              mihpayid: existing.mihpayid || undefined,
-              amountInr: existing.amountInr,
-              validUntil: endStr,
-            })
-          );
+        sendPayuHtml(
+          res,
+          200,
+          renderCallbackResultHtml({
+            success: existing.status === 'success',
+            title:
+              existing.status === 'success'
+                ? 'Shilpi Pro Activated!'
+                : 'Payment Pending or Failed',
+            subtitle:
+              existing.status === 'success'
+                ? 'Your payment has been confirmed and your Pro plan is active.'
+                : existing.errorMessage || 'Please check status in the Shilpi app.',
+            txnid: existing.txnid,
+            mihpayid: existing.mihpayid || undefined,
+            amountInr: existing.amountInr,
+            validUntil: endStr,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
       if (!config.payu.merchantKey || !config.payu.merchantSalt) {
-        res.status(503).type('html').send(
+        sendPayuHtml(
+          res,
+          503,
           renderCallbackResultHtml({
             success: false,
             title: 'Gateway Configuration Missing',
             subtitle: 'PayU keys are not configured on the server.',
             txnid,
+            returnUrl: savedReturnUrl,
           })
         );
         return;
@@ -578,17 +607,17 @@ export class SubscriptionController {
 
       if (!safeEqualStrings(postedKey, config.payu.merchantKey)) {
         logger.warn({ txnid }, 'PayU callback merchant key mismatch');
-        res
-          .status(403)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Verification Failed',
-              subtitle: 'Merchant verification failed. No changes were applied.',
-              txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          403,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Verification Failed',
+            subtitle: 'Merchant verification failed. No changes were applied.',
+            txnid,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
@@ -599,17 +628,17 @@ export class SubscriptionController {
         (postedUdf2 && !safeEqualStrings(postedUdf2, String(existing.planMonths)))
       ) {
         logger.warn({ txnid }, 'PayU callback tenant/plan binding mismatch');
-        res
-          .status(403)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Verification Failed',
-              subtitle: 'Transaction binding verification failed.',
-              txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          403,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Verification Failed',
+            subtitle: 'Transaction binding verification failed.',
+            txnid,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
@@ -635,17 +664,17 @@ export class SubscriptionController {
 
       if (!hashValid) {
         logger.warn({ txnid }, 'PayU callback reverse hash mismatch');
-        res
-          .status(403)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Signature Mismatch',
-              subtitle: 'Could not verify PayU payment signature.',
-              txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          403,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Signature Mismatch',
+            subtitle: 'Could not verify PayU payment signature.',
+            txnid,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
@@ -654,17 +683,17 @@ export class SubscriptionController {
           { txnid, postedAmount, expectedAmount: existing.amountInr },
           'PayU callback amount mismatch'
         );
-        res
-          .status(400)
-          .type('html')
-          .send(
-            renderCallbackResultHtml({
-              success: false,
-              title: 'Amount Mismatch',
-              subtitle: 'Payment amount did not match the selected plan.',
-              txnid,
-            })
-          );
+        sendPayuHtml(
+          res,
+          400,
+          renderCallbackResultHtml({
+            success: false,
+            title: 'Amount Mismatch',
+            subtitle: 'Payment amount did not match the selected plan.',
+            txnid,
+            returnUrl: savedReturnUrl,
+          })
+        );
         return;
       }
 
@@ -679,17 +708,17 @@ export class SubscriptionController {
             (s2s.mihpayid && mihpayid && !safeEqualStrings(s2s.mihpayid, mihpayid))
           ) {
             logger.error({ txnid, s2sStatus: s2s.status, s2sAmount: s2s.amount }, 'PayU S2S verification mismatch');
-            res
-              .status(403)
-              .type('html')
-              .send(
-                renderCallbackResultHtml({
-                  success: false,
-                  title: 'Verification Failed',
-                  subtitle: 'PayU server verification did not confirm this payment.',
-                  txnid,
-                })
-              );
+            sendPayuHtml(
+              res,
+              403,
+              renderCallbackResultHtml({
+                success: false,
+                title: 'Verification Failed',
+                subtitle: 'PayU server verification did not confirm this payment.',
+                txnid,
+                returnUrl: savedReturnUrl,
+              })
+            );
             return;
           }
         }
@@ -717,34 +746,33 @@ export class SubscriptionController {
           })
         : undefined;
 
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderCallbackResultHtml({
-            success: isSuccess,
-            title: isSuccess ? 'Shilpi Pro Activated!' : 'Payment Not Completed',
-            subtitle: isSuccess
-              ? `Your ${existing.planMonths}-month Shilpi Pro subscription is now active.`
-              : errorMessage || 'Your payment was cancelled or failed. You can retry inside Shilpi.',
-            txnid,
-            mihpayid,
-            amountInr: existing.amountInr,
-            validUntil,
-          })
-        );
+      sendPayuHtml(
+        res,
+        200,
+        renderCallbackResultHtml({
+          success: isSuccess,
+          title: isSuccess ? 'Shilpi Pro Activated!' : 'Payment Not Completed',
+          subtitle: isSuccess
+            ? `Your ${existing.planMonths}-month Shilpi Pro subscription is now active.`
+            : errorMessage || 'Your payment was cancelled or failed. You can retry inside Shilpi.',
+          txnid,
+          mihpayid,
+          amountInr: existing.amountInr,
+          validUntil,
+          returnUrl: savedReturnUrl,
+        })
+      );
     } catch (error) {
       logger.error({ error }, 'PayU callback handler failed');
-      res
-        .status(500)
-        .type('html')
-        .send(
-          renderCallbackResultHtml({
-            success: false,
-            title: 'Processing Error',
-            subtitle: 'An error occurred while confirming payment. Check status inside the Shilpi app.',
-          })
-        );
+      sendPayuHtml(
+        res,
+        500,
+        renderCallbackResultHtml({
+          success: false,
+          title: 'Processing Error',
+          subtitle: 'An error occurred while confirming payment. Check status inside the Shilpi app.',
+        })
+      );
     }
   }
 
@@ -753,11 +781,14 @@ export class SubscriptionController {
       await ensurePayuTransactionTable();
       const payload = req.body || {};
       const txnid = String(payload.txnid || payload.merchantTransactionId || '').trim();
-      const mihpayid = payload.mihpayid ? String(payload.mihpayid).trim() : undefined;
+      const rawMihpayid = payload.mihpayid || payload.payuId;
+      const mihpayid = rawMihpayid ? String(rawMihpayid).trim() : undefined;
       const postedKey = String(payload.key || '').trim();
       const postedStatus = String(payload.status || '').trim();
       const postedAmount = String(payload.amount || '').trim();
       const postedHash = String(payload.hash || '').trim();
+
+      logger.info({ txnid, mihpayid, postedStatus }, 'PayU webhook received');
 
       if ((!txnid && !mihpayid) || !config.payu.merchantKey || !config.payu.merchantSalt) {
         res.status(400).json({ success: false, message: 'Invalid webhook payload' });
@@ -942,6 +973,21 @@ export class SubscriptionController {
     try {
       const beauticianId = req.beauticianId!;
       await ensurePayuTransactionTable();
+
+      const recentPending = await prisma.subscriptionTransaction.findMany({
+        where: {
+          beauticianId,
+          status: 'pending',
+          createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 3,
+        select: { txnid: true },
+      });
+
+      for (const pending of recentPending) {
+        await verifyPendingTransactionWithPayu(pending.txnid);
+      }
 
       const rows = await prisma.subscriptionTransaction.findMany({
         where: { beauticianId },

@@ -269,9 +269,16 @@ export async function finalizePayuTransaction(params: {
       : 'failed';
 
   const result = await prisma.$transaction(async (tx) => {
-    // Atomic conditional claim prevents concurrent callback/webhook/poll double-activation
+    // Atomic conditional claim prevents concurrent callback/webhook/poll double-activation.
+    // If PayU confirms a valid success (after hash + S2S + mihpayid replay checks),
+    // allow reclaiming locally expired/failed/cancelled pending attempts so delayed UPI
+    // approvals still credit Pro, while never overwriting success/processing/refunded/chargeback.
+    const claimableStatuses =
+      mappedStatus === 'success'
+        ? ['pending', 'expired', 'failed', 'cancelled']
+        : ['pending'];
     const claimed = await tx.subscriptionTransaction.updateMany({
-      where: { txnid: params.txnid, status: 'pending' },
+      where: { txnid: params.txnid, status: { in: claimableStatuses } },
       data: { status: 'processing' },
     });
 
