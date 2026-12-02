@@ -28,8 +28,10 @@ const InitiatePayuSchema = z.object({
   returnUrl: z.string().trim().max(256).optional(),
 });
 
+// Allow HTTPS form actions/redirects because PayU (_payment -> api.payu.in -> bank/UPI pages)
+// performs 302 redirects across PayU domains, which Chromium validates against form-action CSP.
 const PAYU_HTML_CSP =
-  "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://secure.payu.in https://test.payu.in;";
+  "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https:;";
 
 function sendPayuHtml(res: Response, statusCode: number, html: string): void {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
