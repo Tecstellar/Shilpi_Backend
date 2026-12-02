@@ -79,11 +79,21 @@ function resolvePublicBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
+function formatInrDisplay(rawAmount: string): string {
+  const num = Number(rawAmount);
+  if (!Number.isFinite(num)) return escapeHtml(rawAmount);
+  return num.toLocaleString('en-IN', {
+    minimumFractionDigits: Number.isInteger(num) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 function renderAutoSubmitCheckoutHtml(params: {
   actionUrl: string;
   fields: Record<string, string>;
   planLabel: string;
   amountInr: string;
+  txnid?: string;
 }): string {
   const inputs = Object.entries(params.fields)
     .map(
@@ -91,39 +101,394 @@ function renderAutoSubmitCheckoutHtml(params: {
         `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}" />`
     )
     .join('\n');
+  const displayAmount = formatInrDisplay(params.amountInr);
+  const safeTxnid = params.txnid ? escapeHtml(params.txnid) : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Redirecting to PayU — Shilpi Pro</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Checkout — ${escapeHtml(params.planLabel)} | Shilpi</title>
   <style>
-    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#121216; color:#fff; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
-    .card { width:100%; max-width:380px; background:#1b1b22; border:1px solid rgba(255,255,255,0.1); border-radius:20px; padding:28px 22px; text-align:center; }
-    .kicker { font-size:11px; letter-spacing:1.4px; color:#ff4d8d; font-weight:700; text-transform:uppercase; }
-    h1 { font-size:20px; margin:10px 0 6px; }
-    p { font-size:13px; color:rgba(255,255,255,0.7); line-height:1.5; margin:0 0 18px; }
-    .amt { font-size:28px; font-weight:800; color:#fff; margin:8px 0 18px; }
-    .btn { background:#e8276b; color:#fff; border:none; border-radius:12px; padding:13px 20px; font-size:14px; font-weight:700; width:100%; cursor:pointer; }
+    :root {
+      --bg: #111115;
+      --surface: #191920;
+      --surface-elevated: #21212a;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --ink: #f7f6f9;
+      --ink-muted: #a6a4b0;
+      --accent: #e12d6c;
+      --accent-soft: rgba(225, 45, 108, 0.14);
+      --accent-highlight: #ff5c94;
+      --success: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    ::selection { background: var(--accent); color: #ffffff; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
+      background:
+        radial-gradient(620px 380px at 85% 8%, rgba(225, 45, 108, 0.14), transparent 65%),
+        radial-gradient(520px 360px at 10% 92%, rgba(225, 45, 108, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell {
+      width: 100%;
+      max-width: 416px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 24px 24px;
+      box-shadow: 0 24px 56px -12px rgba(5, 5, 10, 0.65);
+      opacity: 0;
+      transform: translateY(14px) scale(0.985);
+      animation: cardEnter 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(225, 45, 108, 0.35);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .secure-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.1);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      color: #86efac;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .dot-live {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--success);
+      animation: pulseLive 1.8s ease-in-out infinite;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+      color: var(--ink);
+    }
+    .subcopy {
+      margin: 8px 0 0;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+    }
+    .amount-panel {
+      margin-top: 22px;
+      padding: 18px;
+      border-radius: 14px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+    }
+    .amount-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .amount-value {
+      font-size: 32px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+    .gst-pill {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+    .meta-line {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .meta-ref {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 210px;
+    }
+    .bridge {
+      margin: 22px 0 20px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .node {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .node-payu {
+      border-color: rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.09);
+    }
+    .track {
+      position: relative;
+      flex: 1;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .track-beam {
+      position: absolute;
+      inset: 0;
+      width: 48%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, transparent, var(--accent-highlight), #ffffff);
+      animation: beamSlide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    .btn {
+      position: relative;
+      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+      min-height: 48px;
+      padding: 13px 20px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 10px 24px -6px rgba(225, 45, 108, 0.45);
+      transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease, opacity 160ms ease;
+    }
+    .btn:hover { background: #ec3977; }
+    .btn:active { transform: translateY(1px) scale(0.985); }
+    .btn:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+    .btn[data-submitting="true"] { opacity: 0.92; cursor: wait; }
+    .btn::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.22) 50%, transparent 65%);
+      transform: translateX(-110%);
+      animation: btnSheen 2.4s ease-in-out 0.4s infinite;
+    }
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.32);
+      border-top-color: #ffffff;
+      border-radius: 999px;
+      display: none;
+      animation: spin 750ms linear infinite;
+    }
+    .btn[data-submitting="true"] .spinner { display: inline-block; }
+    .btn[data-submitting="true"] .arrow { display: none; }
+    .methods {
+      margin-top: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .sep {
+      width: 3px;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.24);
+    }
+    @keyframes cardEnter {
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes beamSlide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(230%); }
+    }
+    @keyframes btnSheen {
+      0%, 55% { transform: translateX(-110%); }
+      100% { transform: translateX(120%); }
+    }
+    @keyframes pulseLive {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .shell { animation: none; opacity: 1; transform: none; }
+      .dot-live, .track-beam, .btn::after { animation: none; }
+      .track-beam { width: 100%; opacity: 0.55; }
+      .btn { transition: opacity 150ms ease; }
+      .btn:active { transform: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="kicker">SHILPI PRO CHECKOUT</div>
+  <main class="shell">
+    <div class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 100 100" fill="none">
+            <path d="M 12 0 L 58.7 0 L 45.1 13.6 L 13.6 13.6 L 13.6 86.4 L 86.4 86.4 L 86.4 54.9 L 100 41.3 L 100 88 A 12 12 0 0 1 88 100 L 12 100 A 12 12 0 0 1 0 88 L 0 12 A 12 12 0 0 1 12 0 Z" fill="#ff5c94"/>
+            <path d="M 22.7 58.5 L 22.7 77.3 L 41.5 77.3 A 24 24 0 0 0 22.7 58.5 Z" fill="#ff5c94"/>
+            <path d="M 30.2 51.7 L 70.2 11.7 A 15.5 15.5 0 0 1 88.2 29.7 L 48.4 69.5 A 15.5 15.5 0 0 0 30.2 51.7 Z" fill="#ff5c94"/>
+            <path d="M 75.6 6.4 A 15.5 15.5 0 0 1 93.6 24.4 A 12.8 12.8 0 0 0 75.6 6.4 Z" fill="#ff5c94"/>
+          </svg>
+        </span>
+        <span class="brand-name">Shilpi Studio</span>
+      </div>
+      <span class="secure-badge">
+        <span class="dot-live" aria-hidden="true"></span>
+        256-bit TLS
+      </span>
+    </div>
+
     <h1>${escapeHtml(params.planLabel)}</h1>
-    <div class="amt">₹${escapeHtml(params.amountInr)}</div>
-    <p>Connecting securely to PayU Payment Gateway (UPI, Cards &amp; NetBanking)...</p>
+    <p class="subcopy" id="statusCopy">Preparing encrypted handoff to PayU checkout...</p>
+
+    <section class="amount-panel" aria-label="Order summary">
+      <div class="amount-row">
+        <span class="amount-value">&#8377;${displayAmount}</span>
+        <span class="gst-pill">Incl. 18% GST</span>
+      </div>
+      ${
+        safeTxnid
+          ? `<div class="meta-line"><span>Order Ref</span><span class="meta-ref">${safeTxnid}</span></div>`
+          : ''
+      }
+    </section>
+
+    <div class="bridge" aria-hidden="true">
+      <div class="node">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ff5c94" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+          <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+        </svg>
+      </div>
+      <div class="track"><div class="track-beam"></div></div>
+      <div class="node node-payu">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <path d="m9 12 2 2 4-4"></path>
+        </svg>
+      </div>
+    </div>
+
     <form id="payuCheckoutForm" method="POST" action="${escapeHtml(params.actionUrl)}">
       ${inputs}
-      <button type="submit" class="btn">Proceed to PayU</button>
+      <button type="submit" id="proceedBtn" class="btn">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="btnLabel">Proceed to PayU</span>
+        <svg class="arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12h14"></path>
+          <path d="m12 5 7 7-7 7"></path>
+        </svg>
+      </button>
     </form>
-  </div>
+
+    <div class="methods">
+      <span>UPI</span>
+      <span class="sep" aria-hidden="true"></span>
+      <span>Cards</span>
+      <span class="sep" aria-hidden="true"></span>
+      <span>NetBanking</span>
+      <span class="sep" aria-hidden="true"></span>
+      <span>PayU India</span>
+    </div>
+  </main>
+
   <script>
-    setTimeout(function () {
+    (function () {
       var form = document.getElementById('payuCheckoutForm');
-      if (form) form.submit();
-    }, 350);
+      var btn = document.getElementById('proceedBtn');
+      var label = document.getElementById('btnLabel');
+      var copy = document.getElementById('statusCopy');
+      var submitted = false;
+
+      function triggerPayu() {
+        if (!form || submitted) return;
+        submitted = true;
+        if (btn) btn.setAttribute('data-submitting', 'true');
+        if (label) label.textContent = 'Opening PayU Checkout...';
+        if (copy) copy.textContent = 'Redirecting your browser to PayU India...';
+        form.submit();
+      }
+
+      if (form) {
+        form.addEventListener('submit', function () {
+          submitted = true;
+          if (btn) btn.setAttribute('data-submitting', 'true');
+          if (label) label.textContent = 'Opening PayU Checkout...';
+        });
+      }
+
+      setTimeout(triggerPayu, 900);
+    })();
   </script>
 </body>
 </html>`;
@@ -139,47 +504,160 @@ function renderCallbackResultHtml(params: {
   validUntil?: string;
   returnUrl?: string;
 }): string {
-  const accent = params.success ? '#16a34a' : '#dc2626';
-  const badge = params.success ? 'PAYMENT VERIFIED' : 'PAYMENT NOT COMPLETED';
+  const statusColor = params.success ? '#16a34a' : '#dc2626';
+  const statusSoft = params.success ? 'rgba(22, 163, 74, 0.12)' : 'rgba(220, 38, 38, 0.12)';
+  const statusBorder = params.success ? 'rgba(22, 163, 74, 0.3)' : 'rgba(220, 38, 38, 0.3)';
   const deepLinkUrl = buildPayuResultDeepLink(
     params.returnUrl || 'shilpi://subscription/result',
     params.txnid,
     params.success
   );
+  const displayAmount = params.amountInr ? formatInrDisplay(params.amountInr) : '';
+  const hasMeta = Boolean(displayAmount || params.validUntil || params.txnid || params.mihpayid);
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>${escapeHtml(params.title)} — Shilpi</title>
   <style>
-    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#121216; color:#fff; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
-    .card { width:100%; max-width:400px; background:#ffffff; color:#121212; border-radius:24px; padding:28px 22px; text-align:center; box-shadow:0 16px 40px rgba(0,0,0,0.35); }
-    .pill { display:inline-block; padding:5px 12px; border-radius:999px; font-size:10px; font-weight:800; letter-spacing:1px; color:#fff; background:${accent}; }
-    h1 { font-size:22px; margin:14px 0 8px; }
-    p { font-size:13.5px; color:rgba(18,18,18,0.7); line-height:1.5; margin:0 0 18px; }
-    .meta { background:#f4f4f6; border-radius:14px; padding:14px; text-align:left; font-size:12.5px; margin-bottom:18px; }
-    .row { display:flex; justify-content:space-between; margin:5px 0; gap:10px; }
-    .lbl { color:rgba(18,18,18,0.55); font-weight:600; }
-    .val { font-weight:700; color:#121212; text-align:right; word-break:break-all; }
-    .openBtn { display:block; background:#e8276b; color:#ffffff; text-decoration:none; font-weight:800; font-size:13px; letter-spacing:0.7px; padding:13px 18px; border-radius:12px; margin-bottom:12px; }
-    .note { font-size:12px; font-weight:600; color:rgba(18,18,18,0.6); }
+    * { box-sizing: border-box; }
+    ::selection { background: #e12d6c; color: #ffffff; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
+      background:
+        radial-gradient(560px 360px at 80% 10%, rgba(225, 45, 108, 0.14), transparent 65%),
+        #111115;
+      color: #f7f6f9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      width: 100%;
+      max-width: 412px;
+      background: #191920;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 20px;
+      padding: 28px 24px 24px;
+      box-shadow: 0 24px 56px -12px rgba(5, 5, 10, 0.65);
+      opacity: 0;
+      transform: translateY(14px) scale(0.985);
+      animation: enter 460ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    .status-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      background: ${statusSoft};
+      border: 1px solid ${statusBorder};
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #f7f6f9;
+    }
+    p {
+      margin: 8px 0 0;
+      font-size: 13.5px;
+      color: #a6a4b0;
+      line-height: 1.5;
+    }
+    .meta {
+      margin-top: 20px;
+      background: #21212a;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 14px;
+      padding: 14px 16px;
+      font-size: 12.5px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 0;
+    }
+    .row + .row {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .lbl { color: #a6a4b0; font-weight: 500; }
+    .val {
+      font-weight: 600;
+      color: #f7f6f9;
+      text-align: right;
+      word-break: break-all;
+      font-variant-numeric: tabular-nums;
+    }
+    .openBtn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 48px;
+      margin-top: 22px;
+      background: #e12d6c;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 14px;
+      border-radius: 12px;
+      box-shadow: 0 10px 24px -6px rgba(225, 45, 108, 0.45);
+      transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease;
+    }
+    .openBtn:hover { background: #ec3977; }
+    .openBtn:active { transform: translateY(1px) scale(0.985); }
+    .note {
+      margin-top: 12px;
+      text-align: center;
+      font-size: 12px;
+      color: #a6a4b0;
+    }
+    @keyframes enter {
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .card { animation: none; opacity: 1; transform: none; }
+      .openBtn:active { transform: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <span class="pill">${escapeHtml(badge)}</span>
+  <main class="card">
+    <div class="status-icon" aria-hidden="true">
+      ${
+        params.success
+          ? `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${statusColor}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`
+          : `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${statusColor}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>`
+      }
+    </div>
     <h1>${escapeHtml(params.title)}</h1>
     <p>${escapeHtml(params.subtitle)}</p>
-    <div class="meta">
-      ${params.amountInr ? `<div class="row"><span class="lbl">Amount</span><span class="val">₹${escapeHtml(params.amountInr)}</span></div>` : ''}
+    ${
+      hasMeta
+        ? `<section class="meta" aria-label="Payment details">
+      ${displayAmount ? `<div class="row"><span class="lbl">Amount</span><span class="val">&#8377;${displayAmount}</span></div>` : ''}
       ${params.validUntil ? `<div class="row"><span class="lbl">Pro Valid Until</span><span class="val">${escapeHtml(params.validUntil)}</span></div>` : ''}
-      ${params.txnid ? `<div class="row"><span class="lbl">Transaction ID</span><span class="val">${escapeHtml(params.txnid)}</span></div>` : ''}
+      ${params.txnid ? `<div class="row"><span class="lbl">Order Ref</span><span class="val">${escapeHtml(params.txnid)}</span></div>` : ''}
       ${params.mihpayid ? `<div class="row"><span class="lbl">PayU Ref</span><span class="val">${escapeHtml(params.mihpayid)}</span></div>` : ''}
-    </div>
-    <a class="openBtn" href="${escapeHtml(deepLinkUrl)}">OPEN SHILPI APP</a>
-    <div class="note">Returning you to Shilpi automatically...</div>
-  </div>
+    </section>`
+        : ''
+    }
+    <a class="openBtn" href="${escapeHtml(deepLinkUrl)}">Return to Shilpi App</a>
+    <div class="note">Returning to Shilpi automatically...</div>
+  </main>
   <script>
     setTimeout(function () {
       window.location.href = ${JSON.stringify(deepLinkUrl)};
@@ -482,6 +960,7 @@ export class SubscriptionController {
         actionUrl: getPayuActionUrl(),
         planLabel: productinfo,
         amountInr: tx.amountInr,
+        txnid: tx.txnid,
         fields: {
           key: config.payu.merchantKey,
           txnid: tx.txnid,
