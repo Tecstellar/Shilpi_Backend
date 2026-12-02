@@ -675,7 +675,8 @@ export class SubscriptionController {
           if (
             s2s.status !== 'success' ||
             s2s.amount === undefined ||
-            Math.abs(s2s.amount - Number(existing.amountInr)) > 0.01
+            Math.abs(s2s.amount - Number(existing.amountInr)) > 0.01 ||
+            (s2s.mihpayid && mihpayid && !safeEqualStrings(s2s.mihpayid, mihpayid))
           ) {
             logger.error({ txnid, s2sStatus: s2s.status, s2sAmount: s2s.amount }, 'PayU S2S verification mismatch');
             res
@@ -751,79 +752,86 @@ export class SubscriptionController {
     try {
       await ensurePayuTransactionTable();
       const payload = req.body || {};
-      const txnid = String(payload.txnid || '').trim();
+      const txnid = String(payload.txnid || payload.merchantTransactionId || '').trim();
+      const mihpayid = payload.mihpayid ? String(payload.mihpayid).trim() : undefined;
       const postedKey = String(payload.key || '').trim();
       const postedStatus = String(payload.status || '').trim();
       const postedAmount = String(payload.amount || '').trim();
       const postedHash = String(payload.hash || '').trim();
 
-      if (!txnid || !config.payu.merchantKey || !config.payu.merchantSalt) {
+      if ((!txnid && !mihpayid) || !config.payu.merchantKey || !config.payu.merchantSalt) {
         res.status(400).json({ success: false, message: 'Invalid webhook payload' });
         return;
       }
 
-      if (!safeEqualStrings(postedKey, config.payu.merchantKey)) {
+      if (postedKey && !safeEqualStrings(postedKey, config.payu.merchantKey)) {
         res.status(403).json({ success: false, message: 'Key mismatch' });
         return;
       }
 
-      const existing = await prisma.subscriptionTransaction.findUnique({ where: { txnid } });
+      const existing = await prisma.subscriptionTransaction.findFirst({
+        where: txnid ? { txnid } : { mihpayid },
+      });
       if (!existing) {
         res.status(404).json({ success: false, message: 'Transaction not found' });
         return;
       }
 
-      if (!postedHash) {
-        res.status(403).json({ success: false, message: 'Missing signature' });
-        return;
-      }
-
-      const valid = verifyPayuResponseHash({
-        salt: config.payu.merchantSalt,
-        key: postedKey,
-        txnid,
-        amount: postedAmount,
-        productinfo: String(payload.productinfo || ''),
-        firstname: String(payload.firstname || ''),
-        email: String(payload.email || ''),
-        status: postedStatus,
-        udf1: String(payload.udf1 || ''),
-        udf2: String(payload.udf2 || ''),
-        udf3: String(payload.udf3 || ''),
-        udf4: String(payload.udf4 || ''),
-        udf5: String(payload.udf5 || ''),
-        additionalCharges: payload.additionalCharges
-          ? String(payload.additionalCharges)
-          : undefined,
-        postedHash,
-      });
-      if (!valid) {
-        res.status(403).json({ success: false, message: 'Invalid signature' });
-        return;
-      }
-
-      if (Math.abs(Number(postedAmount) - Number(existing.amountInr)) > 0.01) {
-        res.status(400).json({ success: false, message: 'Amount mismatch' });
-        return;
-      }
-
-      const clientIp = getClientIp(req);
-
       const eventStatus = `${postedStatus} ${String(payload.event || '')} ${String(
         payload.action || ''
       )}`.toLowerCase();
-
-      if (
+      const isReversalEvent =
         eventStatus.includes('refund') ||
         eventStatus.includes('chargeback') ||
-        eventStatus.includes('dispute')
-      ) {
-        const eventKind = eventStatus.includes('chargeback') || eventStatus.includes('dispute')
-          ? 'chargeback'
-          : 'refunded';
+        eventStatus.includes('dispute');
+
+      const hashValid =
+        postedHash && postedKey
+          ? verifyPayuResponseHash({
+              salt: config.payu.merchantSalt,
+              key: postedKey,
+              txnid: existing.txnid,
+              amount: postedAmount,
+              productinfo: String(payload.productinfo || ''),
+              firstname: String(payload.firstname || ''),
+              email: String(payload.email || ''),
+              status: postedStatus,
+              udf1: String(payload.udf1 || ''),
+              udf2: String(payload.udf2 || ''),
+              udf3: String(payload.udf3 || ''),
+              udf4: String(payload.udf4 || ''),
+              udf5: String(payload.udf5 || ''),
+              additionalCharges: payload.additionalCharges
+                ? String(payload.additionalCharges)
+                : undefined,
+              postedHash,
+            })
+          : false;
+
+      const clientIp = getClientIp(req);
+
+      if (isReversalEvent) {
+        // Reversal/refund webhooks from PayU may omit standard checkout hash fields or send partial refund amount;
+        // verify either valid SHA-512 hash OR authoritative S2S query showing non-success / matching mihpayid.
+        const s2s = await queryPayuTransactionS2S(existing.txnid);
+        const s2sConfirmsReversal =
+          s2s.reachable &&
+          (!existing.mihpayid || !s2s.mihpayid || safeEqualStrings(s2s.mihpayid, existing.mihpayid)) &&
+          s2s.status !== 'success';
+
+        if (!hashValid && !s2sConfirmsReversal) {
+          logger.warn({ txnid: existing.txnid }, 'Unverified PayU refund/chargeback webhook rejected');
+          res.status(403).json({ success: false, message: 'Invalid reversal signature or S2S status' });
+          return;
+        }
+
+        const eventKind =
+          eventStatus.includes('chargeback') || eventStatus.includes('dispute')
+            ? 'chargeback'
+            : 'refunded';
         await handlePayuRefundOrChargeback({
-          txnid,
-          mihpayid: payload.mihpayid ? String(payload.mihpayid) : undefined,
+          txnid: existing.txnid,
+          mihpayid,
           eventKind,
           reason: payload.error_Message ? String(payload.error_Message) : undefined,
           rawResponse: payload,
@@ -833,13 +841,24 @@ export class SubscriptionController {
         return;
       }
 
+      if (!postedHash || !postedKey || !hashValid) {
+        res.status(403).json({ success: false, message: 'Invalid signature' });
+        return;
+      }
+
+      if (Math.abs(Number(postedAmount) - Number(existing.amountInr)) > 0.01) {
+        res.status(400).json({ success: false, message: 'Amount mismatch' });
+        return;
+      }
+
       if (postedStatus.toLowerCase() === 'success') {
-        const s2s = await queryPayuTransactionS2S(txnid);
+        const s2s = await queryPayuTransactionS2S(existing.txnid);
         if (
           s2s.reachable &&
           (s2s.status !== 'success' ||
             s2s.amount === undefined ||
-            Math.abs(s2s.amount - Number(existing.amountInr)) > 0.01)
+            Math.abs(s2s.amount - Number(existing.amountInr)) > 0.01 ||
+            (s2s.mihpayid && mihpayid && !safeEqualStrings(s2s.mihpayid, mihpayid)))
         ) {
           res.status(403).json({ success: false, message: 'S2S verification failed' });
           return;
@@ -847,9 +866,9 @@ export class SubscriptionController {
       }
 
       await finalizePayuTransaction({
-        txnid,
+        txnid: existing.txnid,
         payuStatus: postedStatus,
-        mihpayid: payload.mihpayid ? String(payload.mihpayid) : undefined,
+        mihpayid,
         paymentMode: payload.mode ? String(payload.mode) : undefined,
         bankRefNum: payload.bank_ref_num ? String(payload.bank_ref_num) : undefined,
         errorMessage: payload.error_Message ? String(payload.error_Message) : undefined,

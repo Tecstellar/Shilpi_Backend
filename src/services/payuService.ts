@@ -310,6 +310,36 @@ export async function finalizePayuTransaction(params: {
       return { record: failedRecord, subscription: existingSub, alreadyFinalized: false };
     }
 
+    // Prevent replay of a PayU mihpayid across multiple txnid orders
+    if (params.mihpayid) {
+      const duplicateMihpay = await tx.subscriptionTransaction.findFirst({
+        where: {
+          mihpayid: params.mihpayid,
+          txnid: { not: record.txnid },
+          status: 'success',
+        },
+        select: { id: true, txnid: true },
+      });
+      if (duplicateMihpay) {
+        logger.error(
+          { txnid: record.txnid, mihpayid: params.mihpayid, existingTxnid: duplicateMihpay.txnid },
+          'SECURITY ALERT: Duplicate PayU mihpayid replay attempt blocked'
+        );
+        const rejectedRecord = await tx.subscriptionTransaction.update({
+          where: { id: record.id },
+          data: {
+            status: 'failed',
+            errorMessage: 'Duplicate PayU payment reference rejected.',
+            rawResponse: params.rawResponse ?? record.rawResponse,
+          },
+        });
+        const existingSub = await tx.subscription.findUnique({
+          where: { beauticianId: record.beauticianId },
+        });
+        return { record: rejectedRecord, subscription: existingSub, alreadyFinalized: false };
+      }
+    }
+
     const existingSub = await tx.subscription.findUnique({
       where: { beauticianId: record.beauticianId },
     });
