@@ -14,6 +14,7 @@ import { AdminController } from '../controllers/adminController.js';
 import { ConsoleOperationsController } from '../controllers/consoleOperationsController.js';
 import { TelemetryController } from '../controllers/telemetryController.js';
 import { SubscriptionController } from '../controllers/subscriptionController.js';
+import { EngagementController } from '../controllers/engagementController.js';
 import { authenticateToken, authenticateAdmin } from '../middleware/authMiddleware.js';
 import { createRateLimiter } from '../middleware/rateLimitMiddleware.js';
 
@@ -181,3 +182,27 @@ v1Router.post('/admin/call-logs', authenticateAdmin, ConsoleOperationsController
 v1Router.patch('/admin/shops/:id/subscription', authenticateAdmin, ConsoleOperationsController.upgradeShopSubscription);
 v1Router.patch('/admin/shops/:id', authenticateAdmin, ConsoleOperationsController.updateShopProfile);
 v1Router.delete('/admin/shops/:id', authenticateAdmin, ConsoleOperationsController.deleteShopAccount);
+
+// 14. Engagement (In-App Popups, Push Broadcasts, Scheduled Delivery) & Support Desk
+v1Router.get('/engagement/assets/:id', EngagementController.serveAsset);
+v1Router.post('/engagement/push-token', authenticateToken, EngagementController.registerPushToken);
+v1Router.get('/engagement/popups/active', authenticateToken, EngagementController.getActivePopupsForMerchant);
+v1Router.post('/engagement/popups/:id/ack', authenticateToken, EngagementController.acknowledgePopup);
+v1Router.get('/notifications', authenticateToken, EngagementController.listMerchantNotifications);
+v1Router.patch('/notifications/read', authenticateToken, EngagementController.markNotificationsRead);
+v1Router.get('/support/tickets', authenticateToken, EngagementController.listMySupportTickets);
+v1Router.post('/support/tickets', authenticateToken, EngagementController.createSupportTicket);
+v1Router.post('/support/tickets/:id/ack-popup', authenticateToken, EngagementController.acknowledgeSupportReplyPopup);
+
+v1Router.get('/admin/engagement/overview', authenticateAdmin, EngagementController.getAdminOverview);
+v1Router.post('/admin/engagement/upload', authenticateAdmin, EngagementController.uploadAsset);
+v1Router.post('/admin/engagement/popups', authenticateAdmin, EngagementController.createPopup);
+v1Router.patch('/admin/engagement/popups/:id', authenticateAdmin, EngagementController.updatePopup);
+v1Router.delete('/admin/engagement/popups/:id', authenticateAdmin, EngagementController.deletePopup);
+v1Router.post('/admin/engagement/broadcasts', authenticateAdmin, EngagementController.createBroadcast);
+v1Router.patch('/admin/engagement/broadcasts/:id/cancel', authenticateAdmin, EngagementController.cancelBroadcast);
+v1Router.delete('/admin/engagement/broadcasts/:id', authenticateAdmin, EngagementController.deleteBroadcast);
+
+v1Router.get('/admin/support/tickets', authenticateAdmin, EngagementController.listAdminSupportTickets);
+v1Router.post('/admin/support/tickets/:id/reply', authenticateAdmin, EngagementController.replySupportTicket);
+v1Router.patch('/admin/support/tickets/:id', authenticateAdmin, EngagementController.updateSupportTicketStatus);

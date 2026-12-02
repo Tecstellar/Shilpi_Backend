@@ -92,6 +92,8 @@ enum NotificationType {
   due_payment
   subscription_alert
   system_notice
+  broadcast
+  support_reply
 }
 
 // 1. Beauticians (Tenants)
@@ -124,6 +126,8 @@ model Beautician {
   reminders       Reminder[]
   auditLogs       AuditLog[]
   deviceTokens    DeviceToken[]
+  popupDismissals InAppPopupDismissal[]
+  supportTickets  SupportTicket[]
 
   @@index([status])
   @@index([city])
@@ -374,13 +378,16 @@ model Notification {
   id           String           @id @default(uuid()) @db.Uuid
   beauticianId String           @map("beautician_id") @db.Uuid
   type         NotificationType
-  title        String           @db.VarChar(120)
+  title        String           @db.VarChar(160)
   message      String           @db.Text
+  imageUrl     String?          @map("image_url") @db.Text
+  meta         Json?
   isRead       Boolean          @default(false) @map("is_read")
   actionUrl    String?          @map("action_url") @db.Text
   createdAt    DateTime         @default(now()) @map("created_at")
 
   @@index([beauticianId, isRead])
+  @@index([beauticianId, createdAt])
   @@map("notifications")
 }
 
@@ -567,4 +574,115 @@ model SubscriptionTransaction {
   @@index([beauticianId, status, createdAt])
   @@index([status, createdAt])
   @@map("subscription_transactions")
+}
+
+// 23. Uploaded Images for Engagement Popups & Push Broadcasts
+model EngagementAsset {
+  id        String   @id @default(uuid()) @db.Uuid
+  filename  String   @db.VarChar(180)
+  mimeType  String   @map("mime_type") @db.VarChar(60)
+  sizeBytes Int      @map("size_bytes")
+  dataBase64 String  @map("data_base64") @db.Text
+  createdBy String?  @map("created_by") @db.VarChar(150)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("engagement_assets")
+}
+
+// 24. In-App Pop-Ups & Announcements
+model InAppPopup {
+  id                 String                @id @default(uuid()) @db.Uuid
+  title              String?               @db.VarChar(160)
+  targetAudience     String                @default("all") @map("target_audience") @db.VarChar(40)
+  targetBeauticianId String?               @map("target_beautician_id") @db.Uuid
+  targetState        String?               @map("target_state") @db.VarChar(60)
+  targetCity         String?               @map("target_city") @db.VarChar(60)
+  placement          String                @default("full_screen_75") @db.VarChar(30)
+  displayType        String                @default("single_image") @map("display_type") @db.VarChar(30)
+  images             Json                  @default("[]")
+  dismissible        Boolean               @default(true)
+  startDate          DateTime              @map("start_date")
+  endDate            DateTime              @map("end_date")
+  actionLabel        String?               @map("action_label") @db.VarChar(80)
+  appRoute           String                @default("home") @map("app_route") @db.VarChar(60)
+  isActive           Boolean               @default(true) @map("is_active")
+  createdBy          String?               @map("created_by") @db.VarChar(150)
+  createdAt          DateTime              @default(now()) @map("created_at")
+  updatedAt          DateTime              @updatedAt @map("updated_at")
+
+  dismissals         InAppPopupDismissal[]
+
+  @@index([isActive, startDate, endDate])
+  @@index([createdAt])
+  @@map("in_app_popups")
+}
+
+// 25. Per-Merchant Popup Dismiss / Action Tracking
+model InAppPopupDismissal {
+  id           String     @id @default(uuid()) @db.Uuid
+  popupId      String     @map("popup_id") @db.Uuid
+  beauticianId String     @map("beautician_id") @db.Uuid
+  actionTaken  String     @default("dismissed") @map("action_taken") @db.VarChar(24)
+  createdAt    DateTime   @default(now()) @map("created_at")
+
+  popup        InAppPopup @relation(fields: [popupId], references: [id], onDelete: Cascade)
+  beautician   Beautician @relation(fields: [beauticianId], references: [id], onDelete: Cascade)
+
+  @@unique([popupId, beauticianId])
+  @@index([beauticianId])
+  @@map("in_app_popup_dismissals")
+}
+
+// 26. Push Broadcast Campaigns (Immediate & Scheduled)
+model PushBroadcast {
+  id                 String    @id @default(uuid()) @db.Uuid
+  title              String    @db.VarChar(160)
+  message            String    @db.Text
+  targetAudience     String    @default("all") @map("target_audience") @db.VarChar(40)
+  targetBeauticianId String?   @map("target_beautician_id") @db.Uuid
+  targetState        String?   @map("target_state") @db.VarChar(60)
+  targetCity         String?   @map("target_city") @db.VarChar(60)
+  imageUrl           String?   @map("image_url") @db.Text
+  deliveryMode       String    @default("immediate") @map("delivery_mode") @db.VarChar(24)
+  scheduledAt        DateTime? @map("scheduled_at")
+  status             String    @default("scheduled") @db.VarChar(24)
+  sentAt             DateTime? @map("sent_at")
+  recipientCount     Int       @default(0) @map("recipient_count")
+  pushSentCount      Int       @default(0) @map("push_sent_count")
+  errorMessage       String?   @map("error_message") @db.Text
+  createdBy          String?   @map("created_by") @db.VarChar(150)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, scheduledAt])
+  @@index([createdAt])
+  @@map("push_broadcasts")
+}
+
+// 27. Support Desk Tickets (Settings -> Admin Support Desk -> Notification Popup)
+model SupportTicket {
+  id                String     @id @default(uuid()) @db.Uuid
+  beauticianId      String     @map("beautician_id") @db.Uuid
+  merchantName      String     @map("merchant_name") @db.VarChar(120)
+  studioName        String     @map("studio_name") @db.VarChar(150)
+  phone             String     @db.VarChar(20)
+  city              String?    @db.VarChar(60)
+  state             String?    @db.VarChar(60)
+  subject           String     @default("Support Request") @db.VarChar(160)
+  issue             String     @db.Text
+  status            String     @default("open") @db.VarChar(24)
+  adminReply        String?    @map("admin_reply") @db.Text
+  repliedBy         String?    @map("replied_by") @db.VarChar(150)
+  repliedAt         DateTime?  @map("replied_at")
+  replyPopupAckedAt DateTime?  @map("reply_popup_acked_at")
+  createdAt         DateTime   @default(now()) @map("created_at")
+  updatedAt         DateTime   @updatedAt @map("updated_at")
+
+  beautician        Beautician @relation(fields: [beauticianId], references: [id], onDelete: Cascade)
+
+  @@index([beauticianId, createdAt])
+  @@index([status, createdAt])
+  @@index([beauticianId, replyPopupAckedAt])
+  @@map("support_tickets")
 }
