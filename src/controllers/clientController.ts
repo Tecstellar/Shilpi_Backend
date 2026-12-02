@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
+import { FREE_PLAN_LIMITS, SubscriptionService } from '../services/subscriptionService.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 function extractDigits(raw: string): string {
   return String(raw || '').replace(/\D/g, '');
@@ -83,20 +85,30 @@ const ToggleStatusSchema = z.object({
   isActive: z.boolean(),
 });
 
+class ClientDomainError extends Error {
+  constructor(
+    public statusCode: number,
+    public payload: Record<string, any>
+  ) {
+    super(String(payload.message || 'Client error'));
+  }
+}
+
 export class ClientController {
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const { search, limit = '200', page = '1' } = req.query;
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
 
-      const take = Math.min(200, Math.max(1, parseInt(limit as string, 10)));
-      const skip = (Math.max(1, parseInt(page as string, 10)) - 1) * take;
+      const take = parsePositiveInt(req.query.limit, 200, 1, 200);
+      const page = parsePositiveInt(req.query.page, 1, 1, 10_000);
+      const skip = (page - 1) * take;
 
       const where: any = { beauticianId };
       if (search) {
         where.OR = [
-          { name: { contains: search as string, mode: 'insensitive' } },
-          { phone: { contains: search as string } },
+          { name: { contains: search, mode: 'insensitive' } },
+          { phone: { contains: search } },
         ];
       }
 
@@ -116,7 +128,7 @@ export class ClientController {
       res.status(200).json({
         success: true,
         data: clients,
-        pagination: { total, page: parseInt(page as string, 10), limit: take },
+        pagination: { total, page, limit: take },
       });
     } catch (error) {
       logger.error({ error }, 'List clients failed');
@@ -140,50 +152,81 @@ export class ClientController {
         return;
       }
 
-      const { name, phone, email, address, notes, profilePhotoUrl, photoUri, isVip, isActive, weddingDate } = parsed.data;
+      const { name, phone, email, address, notes, profilePhotoUrl, photoUri, isVip, isActive, weddingDate } =
+        parsed.data;
       const incomingKey = getPhoneKey(phone);
       const cleanPhone = formatStoredPhone(phone);
       const resolvedPhotoUrl = profilePhotoUrl !== undefined ? profilePhotoUrl : photoUri;
 
-      const existingClients = await prisma.client.findMany({
-        where: { beauticianId },
-        select: { id: true, name: true, phone: true },
-      });
-      const duplicate = existingClients.find((c) => getPhoneKey(c.phone) === incomingKey);
+      const client = await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT id FROM beauticians WHERE id = ${beauticianId}::uuid FOR UPDATE`;
 
-      if (duplicate) {
+          // Fast indexed/normalized duplicate phone lookup in SQL (avoids loading full directory)
+          const tailKey = incomingKey.length > 10 ? incomingKey.slice(-10) : incomingKey;
+          const dupRows = await tx.$queryRaw<Array<{ id: string; name: string }>>`
+            SELECT id, name FROM clients
+            WHERE beautician_id = ${beauticianId}::uuid
+              AND (
+                phone = ${cleanPhone}
+                OR RIGHT(REGEXP_REPLACE(phone, '\D', '', 'g'), 10) = ${tailKey}
+              )
+            LIMIT 1
+          `;
+
+          if (dupRows.length > 0) {
+            throw new ClientDomainError(409, {
+              code: 'DUPLICATE_CLIENT_PHONE',
+              existingName: dupRows[0].name,
+              existingClientId: dupRows[0].id,
+              message: `This client was already registered in the name of "${dupRows[0].name}".`,
+            });
+          }
+
+          const sub = await SubscriptionService.getStudioSummary(beauticianId, tx);
+          if (!sub.isPremium && sub.usage.clients >= FREE_PLAN_LIMITS.clients) {
+            throw new ClientDomainError(403, {
+              code: 'FREE_PLAN_CLIENT_LIMIT',
+              limit: FREE_PLAN_LIMITS.clients,
+              used: sub.usage.clients,
+              message: `Free plan allows up to ${FREE_PLAN_LIMITS.clients} clients. Please upgrade to Pro to add more clients.`,
+            });
+          }
+
+          return tx.client.create({
+            data: {
+              beauticianId,
+              name: name.trim(),
+              phone: cleanPhone,
+              email: email || null,
+              address: address || null,
+              notes: notes?.trim() || null,
+              profilePhotoUrl: resolvedPhotoUrl || null,
+              isVip: isVip ?? false,
+              isActive: isActive ?? true,
+              weddingDate: weddingDate ? new Date(`${weddingDate}T00:00:00.000Z`) : null,
+            },
+          });
+        },
+        { maxWait: 10000, timeout: 25000 }
+      );
+
+      logger.info({ clientId: client.id, beauticianId }, 'Client saved to database');
+      res.status(201).json({ success: true, data: client });
+    } catch (error: any) {
+      if (error instanceof ClientDomainError) {
+        res.status(error.statusCode).json({ success: false, error: error.payload });
+        return;
+      }
+      if (error?.code === 'P2002') {
         res.status(409).json({
           success: false,
-          error: {
-            code: 'DUPLICATE_CLIENT_PHONE',
-            existingName: duplicate.name,
-            existingClientId: duplicate.id,
-            message: `This client was already registered in the name of "${duplicate.name}".`,
-          },
+          error: { code: 'DUPLICATE_CLIENT_PHONE', message: 'A client with this phone number already exists.' },
         });
         return;
       }
-
-      const client = await prisma.client.create({
-        data: {
-          beauticianId,
-          name: name.trim(),
-          phone: cleanPhone,
-          email: email || null,
-          address: address || null,
-          notes: notes?.trim() || null,
-          profilePhotoUrl: resolvedPhotoUrl || null,
-          isVip: isVip ?? false,
-          isActive: isActive ?? true,
-          weddingDate: weddingDate ? new Date(weddingDate) : null,
-        },
-      });
-
-      logger.info({ clientId: client.id, beauticianId, phone: cleanPhone }, 'Client saved to database');
-      res.status(201).json({ success: true, data: client });
-    } catch (error: any) {
       logger.error({ error }, 'Create client failed');
-      res.status(500).json({ success: false, error: { message: error.message || 'Internal server error' } });
+      res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 
@@ -202,69 +245,108 @@ export class ClientController {
         return;
       }
 
-      const existingClients = await prisma.client.findMany({
-        where: { beauticianId },
-        select: { id: true, name: true, phone: true },
-      });
+      const { imported, skippedDuplicates, skippedInvalid } = await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT id FROM beauticians WHERE id = ${beauticianId}::uuid FOR UPDATE`;
 
-      const phoneMap = new Map<string, { id: string; name: string }>();
-      for (const c of existingClients) {
-        const key = getPhoneKey(c.phone);
-        if (key) phoneMap.set(key, { id: c.id, name: c.name });
-      }
-
-      const toCreate: Array<{
-        beauticianId: string;
-        name: string;
-        phone: string;
-        notes: string | null;
-        isActive: boolean;
-      }> = [];
-      const skippedDuplicates: { name: string; phone: string; existingName: string; message: string }[] = [];
-      const skippedInvalid: { name: string; phone: string; reason: string }[] = [];
-
-      for (const contact of parsed.data.contacts) {
-        const cleanName = contact.name.trim();
-        const rawPhone = (contact.phone || '').trim();
-        if (!rawPhone || !isValidPhone(rawPhone)) {
-          skippedInvalid.push({
-            name: cleanName,
-            phone: rawPhone,
-            reason: 'Mobile number is missing or invalid.',
+          const existingClients = await tx.client.findMany({
+            where: { beauticianId },
+            select: { id: true, name: true, phone: true },
           });
-          continue;
-        }
 
-        const key = getPhoneKey(rawPhone);
-        const dup = phoneMap.get(key);
-        if (dup) {
-          skippedDuplicates.push({
-            name: cleanName,
-            phone: rawPhone,
-            existingName: dup.name,
-            message: `This client was already registered in the name of "${dup.name}".`,
-          });
-          continue;
-        }
+          const phoneMap = new Map<string, { id: string; name: string }>();
+          for (const c of existingClients) {
+            const key = getPhoneKey(c.phone);
+            if (key) phoneMap.set(key, { id: c.id, name: c.name });
+          }
 
-        const formattedPhone = formatStoredPhone(rawPhone);
-        phoneMap.set(key, { id: '', name: cleanName });
-        toCreate.push({
-          beauticianId,
-          name: cleanName,
-          phone: formattedPhone,
-          notes: contact.notes?.trim() || null,
-          isActive: true,
-        });
-      }
+          const toCreate: Array<{
+            beauticianId: string;
+            name: string;
+            phone: string;
+            notes: string | null;
+            isActive: boolean;
+          }> = [];
+          const skippedDup: { name: string; phone: string; existingName: string; message: string }[] = [];
+          const skippedInv: { name: string; phone: string; reason: string }[] = [];
 
-      const imported =
-        toCreate.length > 0
-          ? await prisma.client.createManyAndReturn({
-              data: toCreate,
-              skipDuplicates: true,
-            })
-          : [];
+          for (const contact of parsed.data.contacts) {
+            const cleanName = contact.name.trim();
+            const rawPhone = (contact.phone || '').trim();
+            if (!rawPhone || !isValidPhone(rawPhone)) {
+              skippedInv.push({
+                name: cleanName,
+                phone: rawPhone,
+                reason: 'Mobile number is missing or invalid.',
+              });
+              continue;
+            }
+
+            const key = getPhoneKey(rawPhone);
+            const dup = phoneMap.get(key);
+            if (dup) {
+              skippedDup.push({
+                name: cleanName,
+                phone: rawPhone,
+                existingName: dup.name,
+                message: `This client was already registered in the name of "${dup.name}".`,
+              });
+              continue;
+            }
+
+            const formattedPhone = formatStoredPhone(rawPhone);
+            phoneMap.set(key, { id: '', name: cleanName });
+            toCreate.push({
+              beauticianId,
+              name: cleanName,
+              phone: formattedPhone,
+              notes: contact.notes?.trim() || null,
+              isActive: true,
+            });
+          }
+
+          if (toCreate.length > 0) {
+            const sub = await SubscriptionService.getStudioSummary(beauticianId, tx);
+            if (!sub.isPremium) {
+              const remaining = Math.max(0, FREE_PLAN_LIMITS.clients - sub.usage.clients);
+              if (remaining === 0) {
+                throw new ClientDomainError(403, {
+                  code: 'FREE_PLAN_CLIENT_LIMIT',
+                  limit: FREE_PLAN_LIMITS.clients,
+                  used: sub.usage.clients,
+                  remaining: 0,
+                  message: `Free plan limit of ${FREE_PLAN_LIMITS.clients} clients reached. Please upgrade to Pro to import more contacts.`,
+                });
+              }
+              if (toCreate.length > remaining) {
+                throw new ClientDomainError(403, {
+                  code: 'FREE_PLAN_CLIENT_LIMIT',
+                  limit: FREE_PLAN_LIMITS.clients,
+                  used: sub.usage.clients,
+                  remaining,
+                  attempted: toCreate.length,
+                  message: `You have ${sub.usage.clients}/${FREE_PLAN_LIMITS.clients} clients on the Free plan. You can import up to ${remaining} more contact${remaining === 1 ? '' : 's'}, or upgrade to Pro for unlimited clients.`,
+                });
+              }
+            }
+          }
+
+          const created =
+            toCreate.length > 0
+              ? await tx.client.createManyAndReturn({
+                  data: toCreate,
+                  skipDuplicates: true,
+                })
+              : [];
+
+          return {
+            imported: created,
+            skippedDuplicates: skippedDup,
+            skippedInvalid: skippedInv,
+          };
+        },
+        { maxWait: 10000, timeout: 25000 }
+      );
 
       res.status(201).json({
         success: true,
@@ -275,17 +357,25 @@ export class ClientController {
         },
       });
     } catch (error: any) {
+      if (error instanceof ClientDomainError) {
+        res.status(error.statusCode).json({ success: false, error: error.payload });
+        return;
+      }
       logger.error({ error }, 'Bulk import clients failed');
-      res.status(500).json({ success: false, error: { message: error.message || 'Internal server error' } });
+      res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 
   static async update(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
-      const parsed = UpdateClientSchema.safeParse(req.body);
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid client ID.' } });
+        return;
+      }
 
+      const parsed = UpdateClientSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
           success: false,
@@ -296,6 +386,7 @@ export class ClientController {
 
       const existing = await prisma.client.findFirst({
         where: { id, beauticianId },
+        select: { id: true },
       });
 
       if (!existing) {
@@ -307,24 +398,31 @@ export class ClientController {
       let nextPhone: string | undefined;
       if (data.phone !== undefined) {
         const incomingKey = getPhoneKey(data.phone);
-        const otherClients = await prisma.client.findMany({
-          where: { beauticianId, id: { not: existing.id } },
-          select: { id: true, name: true, phone: true },
-        });
-        const duplicate = otherClients.find((c) => getPhoneKey(c.phone) === incomingKey);
-        if (duplicate) {
+        const tailKey = incomingKey.length > 10 ? incomingKey.slice(-10) : incomingKey;
+        const cleanNext = formatStoredPhone(data.phone);
+        const dupRows = await prisma.$queryRaw<Array<{ id: string; name: string }>>`
+          SELECT id, name FROM clients
+          WHERE beautician_id = ${beauticianId}::uuid
+            AND id <> ${existing.id}::uuid
+            AND (
+              phone = ${cleanNext}
+              OR RIGHT(REGEXP_REPLACE(phone, '\D', '', 'g'), 10) = ${tailKey}
+            )
+          LIMIT 1
+        `;
+        if (dupRows.length > 0) {
           res.status(409).json({
             success: false,
             error: {
               code: 'DUPLICATE_CLIENT_PHONE',
-              existingName: duplicate.name,
-              existingClientId: duplicate.id,
-              message: `This client was already registered in the name of "${duplicate.name}".`,
+              existingName: dupRows[0].name,
+              existingClientId: dupRows[0].id,
+              message: `This client was already registered in the name of "${dupRows[0].name}".`,
             },
           });
           return;
         }
-        nextPhone = formatStoredPhone(data.phone);
+        nextPhone = cleanNext;
       }
 
       const resolvedPhoto = data.profilePhotoUrl !== undefined ? data.profilePhotoUrl : data.photoUri;
@@ -348,72 +446,81 @@ export class ClientController {
 
       res.status(200).json({ success: true, data: updated });
     } catch (error: any) {
+      if (error?.code === 'P2002') {
+        res.status(409).json({
+          success: false,
+          error: { code: 'DUPLICATE_CLIENT_PHONE', message: 'A client with this phone number already exists.' },
+        });
+        return;
+      }
       logger.error({ error }, 'Update client failed');
-      res.status(500).json({ success: false, error: { message: error.message || 'Internal server error' } });
+      res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 
   static async updateVip(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
-      const parsed = ToggleVipSchema.safeParse(req.body);
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid client ID.' } });
+        return;
+      }
 
+      const parsed = ToggleVipSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ success: false, error: parsed.error.format() });
         return;
       }
 
-      const existing = await prisma.client.findFirst({
+      const result = await prisma.client.updateMany({
         where: { id, beauticianId },
+        data: { isVip: parsed.data.isVip },
       });
 
-      if (!existing) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Client not found in your directory' } });
         return;
       }
 
-      const updated = await prisma.client.update({
-        where: { id: existing.id },
-        data: { isVip: parsed.data.isVip },
-      });
-
+      const updated = await prisma.client.findUnique({ where: { id } });
       res.status(200).json({ success: true, data: updated });
-    } catch (error: any) {
+    } catch (error) {
       logger.error({ error }, 'Update client VIP failed');
-      res.status(500).json({ success: false, error: { message: error.message || 'Internal server error' } });
+      res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 
   static async updateStatus(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
-      const parsed = ToggleStatusSchema.safeParse(req.body);
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid client ID.' } });
+        return;
+      }
 
+      const parsed = ToggleStatusSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ success: false, error: parsed.error.format() });
         return;
       }
 
-      const existing = await prisma.client.findFirst({
+      const result = await prisma.client.updateMany({
         where: { id, beauticianId },
+        data: { isActive: parsed.data.isActive },
       });
 
-      if (!existing) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Client not found in your directory' } });
         return;
       }
 
-      const updated = await prisma.client.update({
-        where: { id: existing.id },
-        data: { isActive: parsed.data.isActive },
-      });
-
+      const updated = await prisma.client.findUnique({ where: { id } });
       res.status(200).json({ success: true, data: updated });
-    } catch (error: any) {
+    } catch (error) {
       logger.error({ error }, 'Update client status failed');
-      res.status(500).json({ success: false, error: { message: error.message || 'Internal server error' } });
+      res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 }

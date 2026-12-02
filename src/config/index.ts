@@ -25,10 +25,11 @@ export const config = {
     cloudFrontUrl: process.env.CLOUDFRONT_URL || 'https://media.shilpiapp.com',
   },
   sms: {
-    apiKey: process.env.SMS_GATEWAY_API_KEY || 'e11be203-4f77-11f1-9800-0200cd936042',
+    apiKey: process.env.SMS_GATEWAY_API_KEY || '',
     templateName: process.env.SMS_TEMPLATE_NAME || 'Login_Verification_OTP',
     senderId: process.env.SMS_SENDER_ID || 'SHILPI',
-    devPrefillOtp: process.env.SMS_DEV_PREFILL_OTP || '528143',
+    devPrefillOtp:
+      process.env.NODE_ENV === 'production' ? '' : process.env.SMS_DEV_PREFILL_OTP || '528143',
     enableDemoAccount: process.env.ENABLE_DEMO_ACCOUNT === 'true' || process.env.NODE_ENV !== 'production',
   },
   razorpay: {
@@ -36,4 +37,23 @@ export const config = {
     keySecret: process.env.RAZORPAY_KEY_SECRET || '',
     webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || '',
   },
+  payu: {
+    env: ((process.env.PAYU_ENV || 'live').toLowerCase() === 'test' ? 'test' : 'live') as 'test' | 'live',
+    merchantKey: (process.env.PAYU_MERCHANT_KEY || '').trim(),
+    merchantSalt: (process.env.PAYU_MERCHANT_SALT || '').trim(),
+    callbackBaseUrl: (process.env.PAYU_CALLBACK_BASE_URL || '').trim().replace(/\/+$/, ''),
+  },
 };
+
+const DEV_JWT_DEFAULT = 'shilpi_super_secret_jwt_key_development_32chars_min';
+if (config.nodeEnv === 'production') {
+  if (!process.env.JWT_SECRET || config.jwt.secret === DEV_JWT_DEFAULT || config.jwt.secret.length < 32) {
+    throw new Error('SECURITY FATAL: Production requires a strong JWT_SECRET (>= 32 chars, not dev default).');
+  }
+  if (!config.adminApiKey || config.adminApiKey.length < 32) {
+    throw new Error('SECURITY FATAL: Production requires a strong ADMIN_API_KEY (>= 32 chars).');
+  }
+  if (!config.payu.merchantKey || !config.payu.merchantSalt) {
+    throw new Error('SECURITY FATAL: Production requires PAYU_MERCHANT_KEY and PAYU_MERCHANT_SALT.');
+  }
+}

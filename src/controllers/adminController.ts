@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma.js';
+import { isPaidSubscription } from '../services/subscriptionService.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 interface CacheEntry {
   expiresAt: number;
@@ -11,7 +13,19 @@ const ADMIN_CACHE_TTL_MS = 120_000;
 const ADMIN_STALE_TTL_MS = 86_400_000;
 const adminCache = new Map<string, CacheEntry>();
 const backgroundRefreshing = new Set<string>();
+const inflightComputes = new Map<string, Promise<any>>();
 let warmTimerStarted = false;
+let indexesEnsured = false;
+
+function runDeduplicated<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inflightComputes.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const p = fn().finally(() => {
+    inflightComputes.delete(key);
+  });
+  inflightComputes.set(key, p);
+  return p;
+}
 
 function getCached(key: string): any | null {
   const entry = adminCache.get(key);
@@ -45,18 +59,30 @@ function triggerBackgroundRefresh(key: string, fn: () => Promise<void>): void {
   });
 }
 
-export function clearAdminCache(): void {
+export function clearAdminCache(cacheKey?: string): void {
+  if (cacheKey) {
+    adminCache.delete(cacheKey);
+    return;
+  }
   adminCache.clear();
-  void warmAdminCaches();
 }
 
-export async function warmAdminCaches(): Promise<void> {
+export async function ensureAdminIndexes(): Promise<void> {
+  if (indexesEnsured) return;
+  indexesEnsured = true;
   try {
     await Promise.allSettled([
       prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_beauticians_city ON beauticians(city)'),
       prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)'),
       prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_merchant_call_logs_response_date ON merchant_call_logs(response_date)'),
     ]);
+  } catch {
+    indexesEnsured = false;
+  }
+}
+
+export async function warmAdminCaches(): Promise<void> {
+  try {
     await Promise.allSettled([
       AdminController.computeFounderMetrics(true),
       AdminController.computeShops(true),
@@ -135,90 +161,98 @@ export class AdminController {
       }
     }
 
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return runDeduplicated('founder-metrics', async () => {
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-    const rows = await prisma.$queryRaw<
-      Array<{
-        total_salons: number;
-        new_today: number;
-        active_salons: number;
-        inactive_salons: number;
-        free_plan_users: number;
-        subscribers: number;
-        total_rev_paise: bigint;
-        cash_rev_paise: bigint;
-        upi_rev_paise: bigint;
-        total_orders: number;
-        completed_orders: number;
-        total_clients: number;
-        incomplete_signups: number;
-        api_calls_today: number;
-      }>
-    >`
-      SELECT
-        (SELECT COUNT(*)::int FROM beauticians) AS total_salons,
-        (SELECT COUNT(*)::int FROM beauticians WHERE created_at >= ${startOfToday}) AS new_today,
-        (SELECT COUNT(*)::int FROM beauticians WHERE status = 'active') AS active_salons,
-        (SELECT COUNT(*)::int FROM beauticians WHERE status <> 'active') AS inactive_salons,
-        (SELECT COUNT(*)::int FROM subscriptions WHERE status = 'active' AND tier = 'free') AS free_plan_users,
-        (SELECT COUNT(*)::int FROM subscriptions WHERE status = 'active' AND tier <> 'free') AS subscribers,
-        (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful') AS total_rev_paise,
-        (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful' AND payment_mode = 'cash') AS cash_rev_paise,
-        (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful' AND payment_mode = 'upi') AS upi_rev_paise,
-        (SELECT COUNT(*)::int FROM bookings) AS total_orders,
-        (SELECT COUNT(*)::int FROM bookings WHERE status = 'completed') AS completed_orders,
-        (SELECT COUNT(*)::int FROM clients) AS total_clients,
-        (SELECT COUNT(*)::int FROM otp_verifications o WHERE o.is_verified = false AND NOT EXISTS (SELECT 1 FROM beauticians b WHERE b.phone = o.phone)) AS incomplete_signups,
-        (
-          (SELECT COUNT(*)::int FROM bookings WHERE created_at >= ${startOfToday}) +
-          (SELECT COUNT(*)::int FROM payments WHERE created_at >= ${startOfToday}) +
-          (SELECT COUNT(*)::int FROM otp_verifications WHERE created_at >= ${startOfToday}) +
-          (SELECT COUNT(*)::int FROM app_telemetry_events WHERE created_at >= ${startOfToday})
-        ) AS api_calls_today
-    `;
+      const rows = await prisma.$queryRaw<
+        Array<{
+          total_salons: number;
+          new_today: number;
+          active_salons: number;
+          inactive_salons: number;
+          free_plan_users: number;
+          subscribers: number;
+          sub_rev_paise: bigint;
+          total_rev_paise: bigint;
+          cash_rev_paise: bigint;
+          upi_rev_paise: bigint;
+          total_orders: number;
+          completed_orders: number;
+          total_clients: number;
+          incomplete_signups: number;
+          api_calls_today: number;
+        }>
+      >`
+        SELECT
+          (SELECT COUNT(*)::int FROM beauticians) AS total_salons,
+          (SELECT COUNT(*)::int FROM beauticians WHERE created_at >= ${startOfToday}) AS new_today,
+          (SELECT COUNT(*)::int FROM beauticians WHERE status = 'active') AS active_salons,
+          (SELECT COUNT(*)::int FROM beauticians WHERE status <> 'active') AS inactive_salons,
+          (SELECT COUNT(*)::int FROM subscriptions WHERE tier = 'free' OR status <> 'active' OR current_period_end <= NOW()) AS free_plan_users,
+          (SELECT COUNT(*)::int FROM subscriptions WHERE status IN ('active', 'trialing') AND tier <> 'free' AND current_period_end > NOW()) AS subscribers,
+          (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM subscription_transactions WHERE status = 'success') AS sub_rev_paise,
+          (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful') AS total_rev_paise,
+          (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful' AND payment_mode = 'cash') AS cash_rev_paise,
+          (SELECT COALESCE(SUM(amount_paise), 0)::bigint FROM payments WHERE status = 'successful' AND payment_mode = 'upi') AS upi_rev_paise,
+          (SELECT COUNT(*)::int FROM bookings) AS total_orders,
+          (SELECT COUNT(*)::int FROM bookings WHERE status = 'completed') AS completed_orders,
+          (SELECT COUNT(*)::int FROM clients) AS total_clients,
+          (SELECT COUNT(*)::int FROM otp_verifications o WHERE o.is_verified = false AND NOT EXISTS (SELECT 1 FROM beauticians b WHERE b.phone = o.phone)) AS incomplete_signups,
+          (
+            (SELECT COUNT(*)::int FROM bookings WHERE created_at >= ${startOfToday}) +
+            (SELECT COUNT(*)::int FROM payments WHERE created_at >= ${startOfToday}) +
+            (SELECT COUNT(*)::int FROM otp_verifications WHERE created_at >= ${startOfToday}) +
+            (SELECT COUNT(*)::int FROM app_telemetry_events WHERE created_at >= ${startOfToday})
+          ) AS api_calls_today
+      `;
 
-    const r = rows[0] || {
-      total_salons: 0,
-      new_today: 0,
-      active_salons: 0,
-      inactive_salons: 0,
-      free_plan_users: 0,
-      subscribers: 0,
-      total_rev_paise: 0n,
-      cash_rev_paise: 0n,
-      upi_rev_paise: 0n,
-      total_orders: 0,
-      completed_orders: 0,
-      total_clients: 0,
-      incomplete_signups: 0,
-      api_calls_today: 0,
-    };
+      const r = rows[0] || {
+        total_salons: 0,
+        new_today: 0,
+        active_salons: 0,
+        inactive_salons: 0,
+        free_plan_users: 0,
+        subscribers: 0,
+        sub_rev_paise: 0n,
+        total_rev_paise: 0n,
+        cash_rev_paise: 0n,
+        upi_rev_paise: 0n,
+        total_orders: 0,
+        completed_orders: 0,
+        total_clients: 0,
+        incomplete_signups: 0,
+        api_calls_today: 0,
+      };
 
-    const payload = {
-      success: true,
-      data: {
-        totalSalons: Number(r.total_salons || 0),
-        newToday: Number(r.new_today || 0),
-        activeSalons: Number(r.active_salons || 0),
-        inactiveSalons: Number(r.inactive_salons || 0),
-        freePlanUsers: Number(r.free_plan_users || 0),
-        subscribers: Number(r.subscribers || 0),
-        revenueOnSubscription: Number(r.subscribers || 0) * 4999,
-        totalRevenueINR: Number(r.total_rev_paise || 0n) / 100,
-        cashTotalINR: Number(r.cash_rev_paise || 0n) / 100,
-        upiTotalINR: Number(r.upi_rev_paise || 0n) / 100,
-        totalOrders: Number(r.total_orders || 0),
-        completedOrders: Number(r.completed_orders || 0),
-        totalClients: Number(r.total_clients || 0),
-        totalIncompleteSignups: Number(r.incomplete_signups || 0),
-        apiCallsToday: Number(r.api_calls_today || 0),
-        timestamp: new Date().toISOString(),
-      },
-    };
+      const subRevInr = Number(r.sub_rev_paise || 0n) / 100;
+      const activeSubCount = Number(r.subscribers || 0);
 
-    setCached('founder-metrics', payload);
-    return payload;
+      const payload = {
+        success: true,
+        data: {
+          totalSalons: Number(r.total_salons || 0),
+          newToday: Number(r.new_today || 0),
+          activeSalons: Number(r.active_salons || 0),
+          inactiveSalons: Number(r.inactive_salons || 0),
+          freePlanUsers: Number(r.free_plan_users || 0),
+          subscribers: activeSubCount,
+          revenueOnSubscription: subRevInr > 0 ? subRevInr : activeSubCount * 4788,
+          totalRevenueINR: Number(r.total_rev_paise || 0n) / 100,
+          cashTotalINR: Number(r.cash_rev_paise || 0n) / 100,
+          upiTotalINR: Number(r.upi_rev_paise || 0n) / 100,
+          totalOrders: Number(r.total_orders || 0),
+          completedOrders: Number(r.completed_orders || 0),
+          totalClients: Number(r.total_clients || 0),
+          totalIncompleteSignups: Number(r.incomplete_signups || 0),
+          apiCallsToday: Number(r.api_calls_today || 0),
+          timestamp: new Date().toISOString(),
+        },
+      };
+
+      setCached('founder-metrics', payload);
+      return payload;
+    });
   }
 
   /**
@@ -246,11 +280,25 @@ export class AdminController {
       }
     }
 
+    return runDeduplicated('shops', async () => {
     const [beauticians, bookingStats] = await Promise.all([
       prisma.beautician.findMany({
         orderBy: { createdAt: 'desc' },
-        include: {
-          subscription: true,
+        select: {
+          id: true,
+          ownerName: true,
+          businessName: true,
+          phone: true,
+          address: true,
+          city: true,
+          state: true,
+          pincode: true,
+          status: true,
+          createdAt: true,
+          updatedAt: true,
+          subscription: {
+            select: { tier: true, status: true, currentPeriodEnd: true },
+          },
           deviceTokens: {
             orderBy: { createdAt: 'desc' },
             take: 1,
@@ -310,7 +358,14 @@ export class AdminController {
         lastBookingAt: null,
       };
       const totalSalesINR = Number(agg.totalSalesPaise) / 100;
-      const isPro = Boolean(b.subscription && b.subscription.tier !== 'free');
+      const isPro = Boolean(
+        b.subscription &&
+          isPaidSubscription(
+            b.subscription.tier,
+            b.subscription.status,
+            b.subscription.currentPeriodEnd
+          )
+      );
       const plan = isPro ? 'Pro Plan' : 'Free Plan';
       const daysActive = Math.max(
         0,
@@ -373,6 +428,7 @@ export class AdminController {
     const payload = { success: true, count: formatted.length, data: formatted };
     setCached('shops', payload);
     return payload;
+    });
   }
 
   /**
@@ -395,7 +451,11 @@ export class AdminController {
    */
   static async getShopDetails(req: Request, res: Response): Promise<void> {
     try {
-      const beauticianId = String(req.params.id || '');
+      const beauticianId = String(req.params.id || '').trim();
+      if (!isValidUuid(beauticianId)) {
+        res.status(400).json({ success: false, message: 'Invalid studio ID' });
+        return;
+      }
       const [packages, bookings, clients] = await Promise.all([
         prisma.servicePackage.findMany({
           where: { beauticianId },
@@ -626,11 +686,16 @@ export class AdminController {
    */
   static async deleteIncompleteSignup(req: Request, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, message: 'Invalid record ID' });
+        return;
+      }
       await prisma.otpVerification.delete({
-        where: { id: String(id) },
+        where: { id },
       });
-      adminCache.clear();
+      clearAdminCache('incomplete-signups');
+      clearAdminCache('founder-metrics');
       res.status(200).json({ success: true, message: 'OTP attempt record deleted successfully' });
     } catch (error) {
       console.error('Error deleting OTP attempt:', error);
@@ -858,8 +923,8 @@ export class AdminController {
         eventsByScreen,
         eventsByVersion,
         eventsByPlatform,
-        deviceTokens,
-        beauticians,
+        deviceTokenCount,
+        deviceTokensByOs,
         bookingCount,
         paymentCount,
         clientCount,
@@ -884,11 +949,10 @@ export class AdminController {
           by: ['platform'],
           _count: { _all: true },
         }),
-        prisma.deviceToken.findMany({
-          select: { id: true, beauticianId: true, deviceOs: true, createdAt: true },
-        }),
-        prisma.beautician.findMany({
-          select: { id: true, businessName: true },
+        prisma.deviceToken.count(),
+        prisma.deviceToken.groupBy({
+          by: ['deviceOs'],
+          _count: { _all: true },
         }),
         prisma.booking.count(),
         prisma.payment.count(),
@@ -897,31 +961,39 @@ export class AdminController {
         prisma.galleryPhoto.count(),
       ]);
 
+      const referencedShopIds = Array.from(
+        new Set(recentEvents.map((e) => e.beauticianId).filter((v): v is string => Boolean(v)))
+      );
+      const beauticians =
+        referencedShopIds.length > 0
+          ? await prisma.beautician.findMany({
+              where: { id: { in: referencedShopIds } },
+              select: { id: true, businessName: true },
+            })
+          : [];
+
       const shopMap = new Map(beauticians.map((b) => [b.id, b.businessName]));
       const uniqueDeviceSet = new Set<string>();
       for (const e of recentEvents) {
         if (e.deviceId) uniqueDeviceSet.add(e.deviceId);
         else if (e.beauticianId) uniqueDeviceSet.add(`shop_${e.beauticianId}`);
       }
-      for (const dt of deviceTokens) {
-        uniqueDeviceSet.add(`tok_${dt.id}`);
-      }
 
       const platformCounts: Record<string, number> = { Android: 0, iOS: 0, Web: 0 };
       for (const p of eventsByPlatform) {
         platformCounts[p.platform] = (platformCounts[p.platform] || 0) + p._count._all;
       }
-      for (const dt of deviceTokens) {
+      for (const dt of deviceTokensByOs) {
         const key = dt.deviceOs.toLowerCase().includes('ios') ? 'iOS' : 'Android';
-        platformCounts[key] = (platformCounts[key] || 0) + 1;
+        platformCounts[key] = (platformCounts[key] || 0) + dt._count._all;
       }
 
       const payload = {
         success: true,
         data: {
           totalTelemetryEvents: totalEvents,
-          uniqueDevices: uniqueDeviceSet.size,
-          registeredDeviceTokens: deviceTokens.length,
+          uniqueDevices: Math.max(uniqueDeviceSet.size, deviceTokenCount),
+          registeredDeviceTokens: deviceTokenCount,
           appVersions: eventsByVersion.map((v) => ({ version: v.appVersion, count: v._count._all })),
           platformCounts,
           screenStats: eventsByScreen.map((s) => ({
@@ -1013,7 +1085,11 @@ export class AdminController {
    */
   static async updateAppBugStatus(req: Request, res: Response): Promise<void> {
     try {
-      const id = String(req.params.id || '');
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, message: 'Invalid bug ID' });
+        return;
+      }
       const status = String(req.body?.status || '').trim();
       if (!['Open', 'Investigating', 'Resolved'].includes(status)) {
         res.status(400).json({ success: false, message: 'Invalid status' });

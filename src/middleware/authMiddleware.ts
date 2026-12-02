@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { prisma } from '../lib/prisma.js';
+import { isValidUuid } from '../lib/httpUtils.js';
 
 export interface AuthenticatedUser {
   userId: string;
@@ -20,9 +21,21 @@ declare global {
   }
 }
 
+const AUTH_CACHE_TTL_MS = 30_000;
+const AUTH_CACHE_MAX_ENTRIES = 5_000;
+const activeStudioCache = new Map<string, { expiresAt: number; status: string }>();
+
+export function invalidateAuthStudioCache(beauticianId?: string): void {
+  if (beauticianId) {
+    activeStudioCache.delete(beauticianId);
+  } else {
+    activeStudioCache.clear();
+  }
+}
+
 export const authenticateToken = async (req: Request, res: Response, next: NextFunction) => {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
 
   if (!token) {
     res.status(401).json({
@@ -33,8 +46,11 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
   }
 
   try {
-    const decoded = jwt.verify(token, config.jwt.secret) as AuthenticatedUser;
-    if (!decoded?.beauticianId) {
+    const decoded = jwt.verify(token, config.jwt.secret, {
+      algorithms: ['HS256'],
+    }) as AuthenticatedUser;
+
+    if (!decoded?.beauticianId || !isValidUuid(decoded.beauticianId)) {
       res.status(401).json({
         success: false,
         error: { code: 'TOKEN_INVALID', message: 'Invalid authentication token payload.' },
@@ -42,15 +58,42 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       return;
     }
 
-    const studio = await prisma.beautician.findUnique({
-      where: { id: decoded.beauticianId },
-      select: { id: true },
-    });
+    const now = Date.now();
+    const cached = activeStudioCache.get(decoded.beauticianId);
+    let studioStatus: string | null = null;
 
-    if (!studio) {
-      res.status(401).json({
+    if (cached && cached.expiresAt > now) {
+      studioStatus = cached.status;
+    } else {
+      if (cached) activeStudioCache.delete(decoded.beauticianId);
+      const studio = await prisma.beautician.findUnique({
+        where: { id: decoded.beauticianId },
+        select: { id: true, status: true },
+      });
+
+      if (!studio) {
+        res.status(401).json({
+          success: false,
+          error: { code: 'STUDIO_NOT_FOUND', message: 'Authenticated studio no longer exists. Please sign in again.' },
+        });
+        return;
+      }
+
+      if (activeStudioCache.size >= AUTH_CACHE_MAX_ENTRIES) {
+        const oldestKey = activeStudioCache.keys().next().value;
+        if (oldestKey) activeStudioCache.delete(oldestKey);
+      }
+      activeStudioCache.set(decoded.beauticianId, {
+        expiresAt: now + AUTH_CACHE_TTL_MS,
+        status: studio.status,
+      });
+      studioStatus = studio.status;
+    }
+
+    if (studioStatus === 'suspended') {
+      res.status(403).json({
         success: false,
-        error: { code: 'STUDIO_NOT_FOUND', message: 'Authenticated studio no longer exists. Please sign in again.' },
+        error: { code: 'STUDIO_SUSPENDED', message: 'This studio account has been suspended. Please contact support.' },
       });
       return;
     }
@@ -58,7 +101,7 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     req.user = decoded;
     req.beauticianId = decoded.beauticianId;
     next();
-  } catch (err) {
+  } catch {
     res.status(401).json({
       success: false,
       error: { code: 'TOKEN_INVALID', message: 'Invalid or expired authentication token.' },

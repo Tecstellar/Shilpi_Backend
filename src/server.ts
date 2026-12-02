@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import cors from 'cors';
@@ -10,18 +10,26 @@ import { logger } from './lib/logger.js';
 import { releaseDbConnections } from './lib/prisma.js';
 import { QrPairingManager } from './lib/qrPairing.js';
 import { setQrPairingManager } from './controllers/qrPairingController.js';
-import { clearDiscoveryCache } from './controllers/discoveryController.js';
-import { clearAdminCache, warmAdminCaches } from './controllers/adminController.js';
+import { ensureAdminIndexes, warmAdminCaches } from './controllers/adminController.js';
 import { v1Router } from './routes/v1Router.js';
 import { createRateLimiter } from './middleware/rateLimitMiddleware.js';
+import { startPayuReconciliationJob } from './services/payuService.js';
 
 const app = express();
 const server = http.createServer(app);
 app.set('trust proxy', 1);
+app.set('etag', 'strong');
+app.disable('x-powered-by');
+
+// AWS ALB/ELB idle timeout is 60s; keeping Node keepAliveTimeout above 60s prevents spurious 502s.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 30_000;
 
 const globalApiLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   maxRequests: 300,
+  keyPrefix: 'global',
   message: 'Too many API requests from this IP. Please slow down.',
 });
 
@@ -33,7 +41,7 @@ const TRUSTED_ORIGIN_PATTERNS = [
 ];
 
 const corsOriginValidator = (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-  // Allow native mobile clients / curl (no Origin header), explicitly allowlisted origins, or trusted Shilpi hosts
+  // Allow native mobile clients (no Origin header), explicitly allowlisted origins, or trusted Shilpi hosts
   if (
     !origin ||
     config.allowedOrigins.includes('*') ||
@@ -50,10 +58,10 @@ const corsOriginValidator = (origin: string | undefined, callback: (err: Error |
 app.use(helmet());
 app.use(compression({ threshold: 512 }));
 app.use(cors({ origin: corsOriginValidator, credentials: true }));
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Logging middleware
+// Logging middleware (skip high-frequency health probes)
 app.use(
   (pinoHttp as any)({
     logger,
@@ -69,13 +77,15 @@ const io = new SocketIOServer(server, {
     origin: corsOriginValidator,
     methods: ['GET', 'POST'],
   },
+  pingTimeout: 20_000,
+  pingInterval: 25_000,
 });
 
 const qrManager = new QrPairingManager(io);
 setQrPairingManager(qrManager);
 
 // Root Welcome & Discovery Endpoint
-app.get('/', (req, res) => {
+app.get('/', (_req, res) => {
   res.status(200).json({
     success: true,
     service: 'Shilpi Studio ERP API & Real-time Gateway',
@@ -89,21 +99,38 @@ app.get('/', (req, res) => {
   });
 });
 
-// Automatically invalidate read caches after successful mutations (POST/PUT/PATCH/DELETE)
-app.use('/api/v1', (req, res, next) => {
-  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
-    res.on('finish', () => {
-      if (res.statusCode >= 200 && res.statusCode < 400) {
-        clearDiscoveryCache();
-        clearAdminCache();
-      }
-    });
-  }
-  next();
-});
-
 // API Routes
 app.use('/api/v1', globalApiLimiter, v1Router);
+
+// Centralized Error Middleware (handles malformed JSON, payload-too-large, and unexpected faults cleanly)
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'INVALID_JSON', message: 'Malformed JSON request body.' },
+    });
+    return;
+  }
+
+  if (err?.type === 'entity.too.large') {
+    res.status(413).json({
+      success: false,
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request payload exceeds the maximum allowed size.' },
+    });
+    return;
+  }
+
+  logger.error({ err }, 'Unhandled Express error');
+  res.status(500).json({
+    success: false,
+    error: { code: 'INTERNAL_ERROR', message: 'Internal server error' },
+  });
+});
 
 // Fallback 404 Handler
 app.use((req, res) => {
@@ -115,14 +142,16 @@ app.use((req, res) => {
 
 // Start Server
 server.listen(config.port, () => {
-  logger.info(`🚀 SHILPI Node.js TypeScript API & WebSocket Server active on port ${config.port}`);
-  logger.info(`📊 Health endpoint available at http://localhost:${config.port}/api/v1/healthz`);
-  void warmAdminCaches();
+  logger.info(`SHILPI Node.js TypeScript API & WebSocket Server active on port ${config.port}`);
+  logger.info(`Health endpoint available at http://localhost:${config.port}/api/v1/healthz`);
+  void ensureAdminIndexes().then(() => warmAdminCaches());
+  startPayuReconciliationJob();
 });
 
-// Graceful Shutdown Handler (Production Checklist #1 - Release DB connections)
+// Graceful Shutdown Handler
 const gracefulShutdown = () => {
   logger.info('Received shutdown signal, terminating server gracefully...');
+  io.close();
   server.close(async () => {
     await releaseDbConnections();
     logger.info('HTTP, WebSocket & DB pool closed.');

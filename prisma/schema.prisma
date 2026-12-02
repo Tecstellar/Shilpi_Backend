@@ -119,6 +119,7 @@ model Beautician {
   bookings        Booking[]
   expenses        Expense[]
   subscription    Subscription?
+  subscriptionTransactions SubscriptionTransaction[]
   galleryPhotos   GalleryPhoto[]
   reminders       Reminder[]
   auditLogs       AuditLog[]
@@ -207,6 +208,7 @@ model ServicePackage {
 
   @@index([beauticianId])
   @@index([beauticianId, isActive])
+  @@index([beauticianId, isActive, serviceType])
   @@map("service_packages")
 }
 
@@ -235,6 +237,7 @@ model Booking {
   reminders      Reminder[]
 
   @@index([beauticianId, bookingDate])
+  @@index([beauticianId, createdAt])
   @@index([beauticianId, status])
   @@index([beauticianId, status, bookingDate])
   @@index([clientId])
@@ -277,6 +280,7 @@ model Payment {
   booking         Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
 
   @@index([bookingId])
+  @@index([bookingId, status, receivedAt])
   @@index([status, paymentMode])
   @@index([status, receivedAt])
   @@index([createdAt])
@@ -311,8 +315,8 @@ model Subscription {
   currentPeriodStart DateTime         @map("current_period_start")
   currentPeriodEnd   DateTime         @map("current_period_end")
   razorpaySubscriptionId String?     @map("razorpay_subscription_id") @db.VarChar(100)
-  clientLimit      Int                @default(15) @map("client_limit")
-  galleryLimit     Int                @default(20) @map("gallery_limit")
+  clientLimit      Int                @default(20) @map("client_limit")
+  galleryLimit     Int                @default(10) @map("gallery_limit")
   createdAt        DateTime           @default(now()) @map("created_at")
   updatedAt        DateTime           @updatedAt @map("updated_at")
 
@@ -344,6 +348,7 @@ model GalleryPhoto {
   booking           Booking?     @relation(fields: [bookingId], references: [id], onDelete: SetNull)
 
   @@index([beauticianId])
+  @@index([beauticianId, createdAt])
   @@map("gallery_photos")
 }
 
@@ -453,6 +458,8 @@ model AppTelemetryEvent {
 
   @@index([createdAt])
   @@index([screenName, createdAt])
+  @@index([platform, createdAt])
+  @@index([deviceId])
   @@index([beauticianId])
   @@map("app_telemetry_events")
 }
@@ -530,4 +537,34 @@ model MerchantCallLog {
   @@index([beauticianId])
   @@index([responseDate])
   @@map("merchant_call_logs")
+}
+
+// 22. PayU Subscription Payment Transactions
+model SubscriptionTransaction {
+  id           String           @id @default(uuid()) @db.Uuid
+  beauticianId String           @map("beautician_id") @db.Uuid
+  txnid        String           @unique @db.VarChar(64)
+  mihpayid     String?          @map("mihpayid") @db.VarChar(80)
+  planMonths   Int              @map("plan_months")
+  tier         SubscriptionTier
+  amountPaise  BigInt           @map("amount_paise")
+  amountInr    String           @map("amount_inr") @db.VarChar(20)
+  gstPaise     BigInt           @default(0) @map("gst_paise")
+  status       String           @default("pending") @db.VarChar(24)
+  paymentMode  String?          @map("payment_mode") @db.VarChar(30)
+  bankRefNum   String?          @map("bank_ref_num") @db.VarChar(100)
+  errorMessage String?          @map("error_message") @db.Text
+  periodStart  DateTime?        @map("period_start")
+  periodEnd    DateTime?        @map("period_end")
+  paidAt       DateTime?        @map("paid_at")
+  rawResponse  Json?            @map("raw_response")
+  createdAt    DateTime         @default(now()) @map("created_at")
+  updatedAt    DateTime         @updatedAt @map("updated_at")
+
+  beautician   Beautician       @relation(fields: [beauticianId], references: [id], onDelete: Cascade)
+
+  @@index([beauticianId, createdAt])
+  @@index([beauticianId, status, createdAt])
+  @@index([status, createdAt])
+  @@map("subscription_transactions")
 }

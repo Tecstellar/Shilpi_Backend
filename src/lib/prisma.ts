@@ -1,32 +1,44 @@
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { logger } from './logger.js';
 
-// Global single instance with connection pool management (Production Checklist #1)
+const enableSlowQueryLogs =
+  process.env.NODE_ENV !== 'production' || process.env.LOG_SLOW_QUERIES === 'true';
+
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
+
+const prismaLogConfig: Prisma.LogDefinition[] = enableSlowQueryLogs
+  ? [
+      { emit: 'event', level: 'query' },
+      { emit: 'event', level: 'error' },
+      { emit: 'event', level: 'warn' },
+    ]
+  : [
+      { emit: 'event', level: 'error' },
+      { emit: 'event', level: 'warn' },
+    ];
 
 export const prisma =
   globalForPrisma.prisma ||
   new PrismaClient({
-    log: [
-      { emit: 'event', level: 'query' },
-      { emit: 'event', level: 'error' },
-      { emit: 'event', level: 'warn' },
-    ],
+    log: prismaLogConfig,
   });
 
 if (process.env.NODE_ENV !== 'production') {
   globalForPrisma.prisma = prisma;
 }
 
-// Log slow queries (>200ms) or database errors
-// @ts-ignore
-prisma.$on('error', (e: any) => {
+if (enableSlowQueryLogs) {
+  (prisma as any).$on('query', (e: any) => {
+    if (typeof e?.duration === 'number' && e.duration >= 200) {
+      logger.warn({ durationMs: e.duration, target: e.target }, 'Slow PostgreSQL query detected');
+    }
+  });
+}
+
+(prisma as any).$on('error', (e: any) => {
   logger.error({ error: e }, 'Database error occurred');
 });
 
-/**
- * Shared helper for background/standalone scripts to guarantee DB connection release.
- */
 export async function withDbTask<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
@@ -35,9 +47,6 @@ export async function withDbTask<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * Cleanly release all Prisma pool connections during server shutdown.
- */
 export async function releaseDbConnections(): Promise<void> {
   await prisma.$disconnect().catch(() => {});
 }

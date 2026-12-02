@@ -13,10 +13,40 @@ interface MemoryOtp {
   createdAt: number;
 }
 
+const MAX_MEMORY_ENTRIES = 5_000;
 const memoryOtpStore = new Map<string, MemoryOtp>();
 const phoneSendTimestamps = new Map<string, number[]>();
 const ipSendTimestamps = new Map<string, number[]>();
 const phoneLockoutMap = new Map<string, number>(); // phone -> lockoutExpiryTimestamp
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V): void {
+  if (!map.has(key) && map.size >= MAX_MEMORY_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+// Periodic cleanup of expired in-memory OTP/rate/lockout state (prevents memory growth)
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of memoryOtpStore.entries()) {
+    if (v.expiresAt < now) memoryOtpStore.delete(k);
+  }
+  for (const [k, expiresAt] of phoneLockoutMap.entries()) {
+    if (expiresAt <= now) phoneLockoutMap.delete(k);
+  }
+  for (const [k, list] of phoneSendTimestamps.entries()) {
+    const fresh = list.filter((t) => t > now - 24 * 3600 * 1000);
+    if (fresh.length === 0) phoneSendTimestamps.delete(k);
+    else phoneSendTimestamps.set(k, fresh);
+  }
+  for (const [k, list] of ipSendTimestamps.entries()) {
+    const fresh = list.filter((t) => t > now - 3600 * 1000);
+    if (fresh.length === 0) ipSendTimestamps.delete(k);
+    else ipSendTimestamps.set(k, fresh);
+  }
+}, 15 * 60 * 1000).unref();
 
 // Batched off-peak retention cleanup for expired OTP rows older than 7 days
 setInterval(async () => {
@@ -171,11 +201,11 @@ export class OtpService {
     // Record send timestamp for phone and IP rate limits
     const phoneList = phoneSendTimestamps.get(phone) || [];
     phoneList.push(now);
-    phoneSendTimestamps.set(phone, phoneList);
+    setBoundedMap(phoneSendTimestamps, phone, phoneList);
 
     const ipList = ipSendTimestamps.get(clientIp) || [];
     ipList.push(now);
-    ipSendTimestamps.set(clientIp, ipList);
+    setBoundedMap(ipSendTimestamps, clientIp, ipList);
 
     // Save in Database
     try {
@@ -188,7 +218,7 @@ export class OtpService {
       });
     } catch (dbErr) {
       // In-memory fallback
-      memoryOtpStore.set(phone, {
+      setBoundedMap(memoryOtpStore, phone, {
         phone,
         otpHash,
         expiresAt: expiresAt.getTime(),
@@ -375,13 +405,17 @@ export class OtpService {
       return;
     }
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://2factor.in/API/V1/${apiKey}/SMS/${mobile10}/${otp}/${template}`;
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: controller.signal });
       const data: any = await response.json();
-      logger.info({ mobile10, status: data?.Status, details: data?.Details }, '2Factor SMS dispatched successfully');
+      logger.info({ mobile10: `******${mobile10.slice(-4)}`, status: data?.Status, details: data?.Details }, '2Factor SMS dispatched successfully');
     } catch (err) {
-      logger.error({ error: err, mobile10 }, 'Failed to dispatch 2Factor SMS');
+      logger.error({ error: err, mobile10: `******${mobile10.slice(-4)}` }, 'Failed to dispatch 2Factor SMS');
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }

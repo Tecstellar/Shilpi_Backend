@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 const CreateReminderSchema = z.object({
   text: z.string().trim().min(1, 'Reminder text is required').max(130),
@@ -69,10 +70,11 @@ export class ReminderController {
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
+      const take = parsePositiveInt(req.query.limit, 100, 1, 200);
       const rows = await prisma.reminder.findMany({
         where: { beauticianId },
         orderBy: [{ remindAt: 'asc' }, { createdAt: 'desc' }],
-        take: 100,
+        take,
       });
 
       res.status(200).json({
@@ -136,7 +138,11 @@ export class ReminderController {
   static async update(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid reminder ID.' } });
+        return;
+      }
       const parsed = UpdateReminderSchema.safeParse(req.body);
 
       if (!parsed.success) {
@@ -190,18 +196,21 @@ export class ReminderController {
   static async remove(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid reminder ID.' } });
+        return;
+      }
 
-      const existing = await prisma.reminder.findFirst({
+      const result = await prisma.reminder.deleteMany({
         where: { id, beauticianId },
       });
 
-      if (!existing) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Reminder not found' } });
         return;
       }
 
-      await prisma.reminder.delete({ where: { id: existing.id } });
       res.status(200).json({ success: true });
     } catch (error) {
       logger.error({ error }, 'Delete reminder failed');

@@ -13,26 +13,84 @@ import { DiscoveryController } from '../controllers/discoveryController.js';
 import { AdminController } from '../controllers/adminController.js';
 import { ConsoleOperationsController } from '../controllers/consoleOperationsController.js';
 import { TelemetryController } from '../controllers/telemetryController.js';
+import { SubscriptionController } from '../controllers/subscriptionController.js';
 import { authenticateToken, authenticateAdmin } from '../middleware/authMiddleware.js';
 import { createRateLimiter } from '../middleware/rateLimitMiddleware.js';
 
+const otpSendLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: 'otp_send',
+  message: 'Too many OTP requests from this network. Please wait a few minutes.',
+});
+
 const authActionLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
-  maxRequests: 25,
+  maxRequests: 30,
+  keyPrefix: 'auth_action',
   message: 'Too many authentication attempts. Please wait 15 minutes and try again.',
+});
+
+const consoleAuthLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: 'console_auth',
+  message: 'Too many console sign-in attempts. Please wait 15 minutes and try again.',
+});
+
+const qrPublicLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 90,
+  keyPrefix: 'qr_public',
+  message: 'Too many QR pairing polls. Please slow down.',
+});
+
+const discoveryLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 120,
+  keyPrefix: 'discovery',
+  message: 'Too many discovery search requests. Please wait a moment.',
+});
+
+const telemetryLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 120,
+  keyPrefix: 'telemetry',
+  message: 'Telemetry rate limit exceeded.',
+});
+
+const payuInitiateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 15,
+  keyPrefix: 'payu_init',
+  message: 'Too many payment checkout attempts. Please wait a few minutes and try again.',
+});
+
+const payuCallbackLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 60,
+  keyPrefix: 'payu_cb',
+  message: 'Too many payment callback requests.',
+});
+
+const payuStatusLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 180,
+  keyPrefix: 'payu_status',
+  message: 'Too many payment status checks. Please wait briefly.',
 });
 
 export const v1Router = Router();
 
-// 1. Healthcheck (Checklist #8)
+// 1. Healthcheck
 v1Router.get('/healthz', HealthController.check);
 
 // 1.1 Public Customer Discovery: Find Nearest Beautician & Lightweight Summary
-v1Router.get('/discovery/summary', DiscoveryController.getSummary);
-v1Router.get('/discovery/beauticians', DiscoveryController.getNearestBeauticians);
+v1Router.get('/discovery/summary', discoveryLimiter, DiscoveryController.getSummary);
+v1Router.get('/discovery/beauticians', discoveryLimiter, DiscoveryController.getNearestBeauticians);
 
 // 2. Authentication & Verification
-v1Router.post('/auth/otp/send', AuthController.sendOtp);
+v1Router.post('/auth/otp/send', otpSendLimiter, AuthController.sendOtp);
 v1Router.post('/auth/otp/verify', authActionLimiter, AuthController.verifyOtp);
 v1Router.post('/auth/register', authActionLimiter, AuthController.register);
 v1Router.get('/auth/me', authenticateToken, AuthController.me);
@@ -40,12 +98,20 @@ v1Router.patch('/auth/me', authenticateToken, AuthController.updateMe);
 v1Router.delete('/auth/account', authenticateToken, AuthController.deleteAccount);
 
 // 3. WhatsApp-Style Web Terminal QR Pairing (Authorized by Mobile)
-v1Router.post('/auth/qr/session', QrPairingController.createSession);
-v1Router.get('/auth/qr/status', QrPairingController.getStatus);
+v1Router.post('/auth/qr/session', qrPublicLimiter, QrPairingController.createSession);
+v1Router.get('/auth/qr/status', qrPublicLimiter, QrPairingController.getStatus);
 v1Router.post('/auth/qr/authorize', authenticateToken, QrPairingController.authorize);
 
-// 4. Authenticated Studio Overview & Dashboard
+// 4. Authenticated Studio Overview & Subscriptions (PayU Checkout + Limits)
 v1Router.get('/dashboard/overview', authenticateToken, DashboardController.getOverview);
+v1Router.get('/subscriptions/limits', authenticateToken, SubscriptionController.getLimits);
+v1Router.get('/subscriptions/history', authenticateToken, SubscriptionController.getHistory);
+v1Router.post('/subscriptions/payu/initiate', authenticateToken, payuInitiateLimiter, SubscriptionController.initiatePayuCheckout);
+v1Router.get('/subscriptions/payu/checkout/:txnid', payuCallbackLimiter, SubscriptionController.servePayuCheckoutPage);
+v1Router.post('/subscriptions/payu/callback', payuCallbackLimiter, SubscriptionController.handlePayuCallback);
+v1Router.get('/subscriptions/payu/callback', payuCallbackLimiter, SubscriptionController.handlePayuCallback);
+v1Router.post('/subscriptions/payu/webhook', payuCallbackLimiter, SubscriptionController.handlePayuWebhook);
+v1Router.get('/subscriptions/payu/status/:txnid', authenticateToken, payuStatusLimiter, SubscriptionController.getPayuTransactionStatus);
 
 // 5. Clients CRM
 v1Router.get('/clients', authenticateToken, ClientController.list);
@@ -86,8 +152,8 @@ v1Router.patch('/packages/:id', authenticateToken, PackageController.update);
 v1Router.delete('/packages/:id', authenticateToken, PackageController.remove);
 
 // 11. Mobile Telemetry & Crash Reporting
-v1Router.post('/telemetry/event', TelemetryController.recordEvent);
-v1Router.post('/telemetry/bug', TelemetryController.recordBug);
+v1Router.post('/telemetry/event', telemetryLimiter, TelemetryController.recordEvent);
+v1Router.post('/telemetry/bug', telemetryLimiter, TelemetryController.recordBug);
 
 // 12. Shilpi Operations Console & Admin Dashboard Endpoints (Protected by Admin Auth)
 v1Router.get('/admin/bootstrap', authenticateAdmin, AdminController.getBootstrap);
@@ -106,8 +172,8 @@ v1Router.patch('/admin/app-bugs/:id', authenticateAdmin, AdminController.updateA
 // 13. Console Users, Ad Spend Ledger, Call Logs, and Subscription Management
 v1Router.get('/admin/console-users', authenticateAdmin, ConsoleOperationsController.listConsoleUsers);
 v1Router.post('/admin/console-users', authenticateAdmin, ConsoleOperationsController.createConsoleUser);
-v1Router.post('/admin/console-users/reset-password', authenticateAdmin, ConsoleOperationsController.resetConsolePassword);
-v1Router.post('/admin/console-auth/verify', authenticateAdmin, ConsoleOperationsController.verifyConsoleLogin);
+v1Router.post('/admin/console-users/reset-password', authenticateAdmin, consoleAuthLimiter, ConsoleOperationsController.resetConsolePassword);
+v1Router.post('/admin/console-auth/verify', authenticateAdmin, consoleAuthLimiter, ConsoleOperationsController.verifyConsoleLogin);
 v1Router.get('/admin/ad-spend', authenticateAdmin, ConsoleOperationsController.listAdSpend);
 v1Router.put('/admin/ad-spend', authenticateAdmin, ConsoleOperationsController.upsertAdSpend);
 v1Router.get('/admin/call-logs', authenticateAdmin, ConsoleOperationsController.listCallLogs);

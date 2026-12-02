@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
+import { isValidUuid } from '../lib/httpUtils.js';
+import { clearDiscoveryCache } from './discoveryController.js';
 
 const ServiceTypeEnum = z.enum(['bridal', 'hair', 'makeup', 'skincare', 'mehendi', 'combo']);
 
@@ -98,6 +100,7 @@ export class PackageController {
         },
       });
 
+      clearDiscoveryCache();
       res.status(201).json({
         success: true,
         data: serializePackage(created),
@@ -111,7 +114,11 @@ export class PackageController {
   static async update(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid package ID.' } });
+        return;
+      }
       const parsed = UpdatePackageSchema.safeParse(req.body);
 
       if (!parsed.success) {
@@ -147,6 +154,7 @@ export class PackageController {
         },
       });
 
+      clearDiscoveryCache();
       res.status(200).json({
         success: true,
         data: serializePackage(updated),
@@ -160,24 +168,25 @@ export class PackageController {
   static async remove(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid package ID.' } });
+        return;
+      }
 
-      const existing = await prisma.servicePackage.findFirst({
+      const result = await prisma.servicePackage.deleteMany({
         where: { id, beauticianId },
       });
 
-      if (!existing) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Package not found' } });
         return;
       }
 
-      await prisma.servicePackage.delete({
-        where: { id: existing.id },
-      });
-
+      clearDiscoveryCache();
       res.status(200).json({
         success: true,
-        data: { id: existing.id },
+        data: { id },
       });
     } catch (error) {
       logger.error({ error }, 'Delete package failed');

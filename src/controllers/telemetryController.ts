@@ -55,7 +55,6 @@ export class TelemetryController {
           osVersion: d.osVersion || null,
         },
       });
-      clearAdminCache();
       res.status(201).json({ success: true, id: created.id });
     } catch {
       res.status(500).json({ success: false, message: 'Failed to store telemetry event' });
@@ -84,7 +83,8 @@ export class TelemetryController {
           status: 'Open',
         },
       });
-      clearAdminCache();
+      // Only invalidate bug-report view, never full admin cache storm
+      clearAdminCache('app-bugs');
       res.status(201).json({ success: true, id: created.id });
     } catch {
       res.status(500).json({ success: false, message: 'Failed to store bug report' });

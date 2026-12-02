@@ -5,6 +5,11 @@ import { prisma } from '../lib/prisma.js';
 import { OtpService } from '../services/otpService.js';
 import { config } from '../config/index.js';
 import { logger } from '../lib/logger.js';
+import { FREE_PLAN_LIMITS, SubscriptionService } from '../services/subscriptionService.js';
+import { getClientIp } from '../lib/httpUtils.js';
+import { invalidateAuthStudioCache } from '../middleware/authMiddleware.js';
+import { clearDiscoveryCache } from './discoveryController.js';
+import { clearAdminCache } from './adminController.js';
 
 const normalizeTenDigitIndianPhone = (raw: string): string => {
   const compact = raw.replace(/[\s\-()]+/g, '');
@@ -53,6 +58,19 @@ const RegisterSchema = z.object({
     .optional(),
 });
 
+const UpdateMeSchema = z.object({
+  ownerName: z.string().trim().min(2).max(100).optional(),
+  businessName: z.string().trim().min(2).max(150).optional(),
+  businessTypes: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
+  city: z.string().trim().max(50).optional().nullable(),
+  address: z.string().trim().max(500).optional().nullable(),
+  pincode: z.string().trim().max(10).optional().nullable(),
+  phone: TenDigitPhoneSchema.optional(),
+  logoUri: z.string().max(5_000_000).optional().nullable(),
+  activeTheme: z.enum(['signature', 'mehendi', 'kumkum', 'indigo']).optional(),
+  themeMode: z.enum(['dark', 'light']).optional(),
+});
+
 export class AuthController {
   static async sendOtp(req: Request, res: Response): Promise<void> {
     try {
@@ -68,10 +86,7 @@ export class AuthController {
         return;
       }
 
-      const clientIp =
-        (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-        req.socket.remoteAddress ||
-        '127.0.0.1';
+      const clientIp = getClientIp(req);
       const result = await OtpService.sendOtp(parsed.data.phone, clientIp);
       if (!result.success) {
         res.status(429).json({ success: false, error: { message: result.message, waitSeconds: result.waitSeconds } });
@@ -124,6 +139,17 @@ export class AuthController {
           isNewUser: true,
           message: 'Phone verified. Please complete registration.',
           phone,
+        });
+        return;
+      }
+
+      if (existingUser.beautician?.status === 'suspended') {
+        res.status(403).json({
+          success: false,
+          error: {
+            code: 'STUDIO_SUSPENDED',
+            message: 'This studio account has been suspended. Please contact support.',
+          },
         });
         return;
       }
@@ -290,8 +316,8 @@ export class AuthController {
                 status: 'active',
                 currentPeriodStart: now,
                 currentPeriodEnd: nextMonth,
-                clientLimit: 15,
-                galleryLimit: 20,
+                clientLimit: FREE_PLAN_LIMITS.clients,
+                galleryLimit: FREE_PLAN_LIMITS.gallery,
               },
             },
             ...(packageRowsNoBeautician.length > 0
@@ -343,8 +369,8 @@ export class AuthController {
               status: 'active',
               currentPeriodStart: now,
               currentPeriodEnd: nextMonth,
-              clientLimit: 15,
-              galleryLimit: 20,
+              clientLimit: FREE_PLAN_LIMITS.clients,
+              galleryLimit: FREE_PLAN_LIMITS.gallery,
             },
           });
 
@@ -363,6 +389,9 @@ export class AuthController {
 
       // Cleanup verified OTP asynchronously without blocking client response
       void prisma.otpVerification.deleteMany({ where: { phone } }).catch(() => {});
+      clearDiscoveryCache();
+      clearAdminCache();
+      invalidateAuthStudioCache(result.beautician.id);
 
       const token = jwt.sign(
         {
@@ -402,7 +431,7 @@ export class AuthController {
   static async me(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const [beautician, packages, user] = await Promise.all([
+      const [beautician, packages, user, subscriptionSummary] = await Promise.all([
         prisma.beautician.findUnique({
           where: { id: beauticianId },
           include: { subscription: true },
@@ -417,6 +446,7 @@ export class AuthController {
               select: { id: true, phone: true, role: true },
             })
           : Promise.resolve(null),
+        SubscriptionService.getStudioSummary(beauticianId),
       ]);
 
       if (!beautician) {
@@ -428,6 +458,7 @@ export class AuthController {
         success: true,
         user,
         beautician,
+        subscriptionSummary,
         packages: packages.map((p) => ({
           ...p,
           pricePaise: Number(p.pricePaise),
@@ -441,30 +472,65 @@ export class AuthController {
 
   /**
    * PATCH /api/v1/auth/me
-   * Update the authenticated user's studio profile
+   * Update the authenticated user's studio profile with strict schema validation
    */
   static async updateMe(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const { ownerName, businessName, businessTypes, city, address, pincode, phone, logoUri } = req.body || {};
+      const parsed = UpdateMeSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: parsed.error.issues[0]?.message || 'Invalid profile update payload.',
+            details: parsed.error.format(),
+          },
+        });
+        return;
+      }
 
-      const updated = await prisma.beautician.update({
-        where: { id: beauticianId },
-        data: {
-          ...(ownerName !== undefined ? { ownerName: String(ownerName).trim() } : {}),
-          ...(businessName !== undefined ? { businessName: String(businessName).trim() } : {}),
-          ...(Array.isArray(businessTypes) ? { businessTypes } : {}),
-          ...(city !== undefined ? { city: String(city).trim() } : {}),
-          ...(address !== undefined ? { address: String(address).trim() } : {}),
-          ...(pincode !== undefined ? { pincode: String(pincode).trim() } : {}),
-          ...(phone !== undefined ? { phone: String(phone).trim() } : {}),
-          ...(logoUri !== undefined ? { profilePhotoUrl: logoUri } : {}),
-        },
+      const d = parsed.data;
+      const updated = await prisma.$transaction(async (tx) => {
+        const shop = await tx.beautician.update({
+          where: { id: beauticianId },
+          data: {
+            ...(d.ownerName !== undefined ? { ownerName: d.ownerName } : {}),
+            ...(d.businessName !== undefined ? { businessName: d.businessName } : {}),
+            ...(d.businessTypes !== undefined ? { businessTypes: d.businessTypes } : {}),
+            ...(d.city !== undefined ? { city: d.city || null } : {}),
+            ...(d.address !== undefined ? { address: d.address || null } : {}),
+            ...(d.pincode !== undefined ? { pincode: d.pincode || null } : {}),
+            ...(d.phone !== undefined ? { phone: d.phone } : {}),
+            ...(d.logoUri !== undefined ? { profilePhotoUrl: d.logoUri || null } : {}),
+            ...(d.activeTheme !== undefined ? { activeTheme: d.activeTheme } : {}),
+            ...(d.themeMode !== undefined ? { themeMode: d.themeMode } : {}),
+          },
+        });
+
+        if (d.phone !== undefined && req.user?.userId) {
+          await tx.user.updateMany({
+            where: { id: req.user.userId, beauticianId },
+            data: { phone: d.phone },
+          });
+        }
+
+        return shop;
       });
 
+      invalidateAuthStudioCache(beauticianId);
+      clearDiscoveryCache();
+      clearAdminCache();
+
       res.status(200).json({ success: true, beautician: updated });
-    } catch (error) {
+    } catch (error: any) {
       logger.error({ error }, 'Update beautician profile failed');
+      if (error?.code === 'P2002') {
+        res.status(409).json({
+          success: false,
+          error: { message: 'This phone number is already linked to another studio.' },
+        });
+        return;
+      }
       res.status(500).json({ success: false, error: { message: 'Failed to update profile' } });
     }
   }
@@ -542,6 +608,10 @@ export class AuthController {
         },
         { timeout: 30000, maxWait: 10000 }
       );
+
+      invalidateAuthStudioCache(beauticianId);
+      clearDiscoveryCache();
+      clearAdminCache();
 
       res.status(200).json({
         success: true,

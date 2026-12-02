@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
+import { isPaidSubscription } from '../services/subscriptionService.js';
+import { parsePositiveInt } from '../lib/httpUtils.js';
 
 // Coordinates lookup for Tamil Nadu & Indian regions
 const CITY_COORDS: Record<string, { lat: number; lng: number }> = {
@@ -32,22 +34,39 @@ function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lon2: num
 }
 
 const DISCOVERY_CACHE_TTL_MS = 30_000;
+const DISCOVERY_CACHE_MAX_ENTRIES = 200;
 const discoveryCache = new Map<string, { expiresAt: number; payload: any }>();
 
 export function clearDiscoveryCache(): void {
   discoveryCache.clear();
 }
 
+function setBoundedDiscoveryCache(key: string, payload: any): void {
+  if (!discoveryCache.has(key) && discoveryCache.size >= DISCOVERY_CACHE_MAX_ENTRIES) {
+    const oldest = discoveryCache.keys().next().value;
+    if (oldest !== undefined) discoveryCache.delete(oldest);
+  }
+  discoveryCache.set(key, {
+    expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+    payload,
+  });
+}
+
 export class DiscoveryController {
   /**
-   * Lightweight summary endpoint for home/client initial load (PERF#3).
+   * Lightweight summary endpoint for home/client initial load.
    * Returns only top 8 active studios and available profession categories.
    */
   static async getSummary(req: Request, res: Response): Promise<void> {
-    req.query.limit = req.query.limit || '8';
-    req.query.pageSize = req.query.pageSize || '8';
-    req.query.section = req.query.section || 'top';
-    return DiscoveryController.getNearestBeauticians(req, res);
+    return DiscoveryController.runDiscovery(req, res, {
+      limit: typeof req.query.limit === 'string' ? req.query.limit : '8',
+      pageSize: typeof req.query.pageSize === 'string' ? req.query.pageSize : '8',
+      section: typeof req.query.section === 'string' ? req.query.section : 'top',
+    });
+  }
+
+  static async getNearestBeauticians(req: Request, res: Response): Promise<void> {
+    return DiscoveryController.runDiscovery(req, res, {});
   }
 
   /**
@@ -55,7 +74,11 @@ export class DiscoveryController {
    * advanced filtering, 50km radius nearby search, dynamic top rankings,
    * profession categories, and pagination.
    */
-  static async getNearestBeauticians(req: Request, res: Response): Promise<void> {
+  private static async runDiscovery(
+    req: Request,
+    res: Response,
+    overrides: { limit?: string; pageSize?: string; section?: string }
+  ): Promise<void> {
     try {
       const hasAuth = Boolean(req.headers.authorization);
       const cacheKey = `${req.originalUrl}|${req.headers.origin || ''}`;
@@ -63,6 +86,7 @@ export class DiscoveryController {
         const cached = discoveryCache.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
           res.setHeader('Vary', 'Origin');
+          res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
           res.status(200).json(cached.payload);
           return;
         }
@@ -71,7 +95,9 @@ export class DiscoveryController {
 
       const searchPincode = typeof req.query.pincode === 'string' ? req.query.pincode.trim() : '';
       const searchCity = typeof req.query.city === 'string' ? req.query.city.trim().toLowerCase() : '';
-      const section = typeof req.query.section === 'string' ? req.query.section.trim().toLowerCase() : 'nearby';
+      const section = (overrides.section || (typeof req.query.section === 'string' ? req.query.section : 'nearby'))
+        .trim()
+        .toLowerCase();
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'All';
       const profession = typeof req.query.profession === 'string' ? req.query.profession.trim() : '';
       const rankingCriteria = typeof req.query.rankingCriteria === 'string' ? req.query.rankingCriteria.trim().toLowerCase() : 'combined';
@@ -80,24 +106,33 @@ export class DiscoveryController {
       const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
 
       // Distance radius filter (e.g. 5, 10, 25, 50, or default 50 for nearby section)
-      let radiusKm = req.query.radiusKm ? parseFloat(req.query.radiusKm as string) : undefined;
+      const parsedRadius = req.query.radiusKm ? Number.parseFloat(String(req.query.radiusKm)) : Number.NaN;
+      let radiusKm = Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : undefined;
       if (section === 'nearby' && radiusKm === undefined) {
-        radiusKm = 50; // Requirement: 50 KM radius default for Nearby section
+        radiusKm = 50;
       }
 
       // Ranking limit (e.g. top_5, top_10, top_20, top_50, top_100, all)
-      const limitParam = typeof req.query.limit === 'string' ? req.query.limit.toLowerCase().replace('top_', '') : undefined;
-      const rankingLimit = limitParam && limitParam !== 'all' ? parseInt(limitParam, 10) : (req.query.topFive === 'true' ? 5 : undefined);
+      const rawLimit = overrides.limit || (typeof req.query.limit === 'string' ? req.query.limit : undefined);
+      const limitParam = rawLimit ? rawLimit.toLowerCase().replace('top_', '') : undefined;
+      const parsedRankingLimit = limitParam && limitParam !== 'all' ? Number.parseInt(limitParam, 10) : Number.NaN;
+      const rankingLimit = Number.isFinite(parsedRankingLimit) && parsedRankingLimit > 0
+        ? parsedRankingLimit
+        : req.query.topFive === 'true'
+        ? 5
+        : undefined;
 
       // Pagination
-      const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-      const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize as string, 10) || 20));
+      const page = parsePositiveInt(req.query.page, 1, 1, 10_000);
+      const pageSize = parsePositiveInt(overrides.pageSize ?? req.query.pageSize, 20, 1, 100);
 
       // Customer coordinates resolution
-      let customerLat = req.query.lat ? parseFloat(req.query.lat as string) : undefined;
-      let customerLng = req.query.lng ? parseFloat(req.query.lng as string) : undefined;
+      const parsedLat = req.query.lat ? Number.parseFloat(String(req.query.lat)) : Number.NaN;
+      const parsedLng = req.query.lng ? Number.parseFloat(String(req.query.lng)) : Number.NaN;
+      let customerLat = Number.isFinite(parsedLat) ? parsedLat : undefined;
+      let customerLng = Number.isFinite(parsedLng) ? parsedLng : undefined;
 
-      if (!customerLat || !customerLng) {
+      if (customerLat === undefined || customerLng === undefined) {
         const cityKey = searchCity || (searchPincode === '628552' ? 'kalugumalai' : 'coimbatore');
         const fallbackCoords = CITY_COORDS[cityKey] || { lat: 11.0168, lng: 76.9558 };
         customerLat = fallbackCoords.lat;
@@ -123,7 +158,7 @@ export class DiscoveryController {
             instagramHandle: true,
             createdAt: true,
             subscription: {
-              select: { tier: true, status: true },
+              select: { tier: true, status: true, currentPeriodEnd: true },
             },
             servicePackages: {
               where: { isActive: true },
@@ -171,7 +206,10 @@ export class DiscoveryController {
       // Map each beautician with real database calculations
       let enriched: any[] = beauticians.map((b: any, index: number) => {
         const completedBookings = completedCountMap.get(b.id) || 0;
-        const isPro = Boolean(b.subscription && b.subscription.tier !== 'free' && b.subscription.status === 'active');
+        const isPro = Boolean(
+          b.subscription &&
+            isPaidSubscription(b.subscription.tier, b.subscription.status, b.subscription.currentPeriodEnd)
+        );
 
         const businessTypes = Array.isArray(b.businessTypes) && b.businessTypes.length > 0
           ? (b.businessTypes as string[])
@@ -385,11 +423,9 @@ export class DiscoveryController {
       };
 
       if (!hasAuth) {
-        discoveryCache.set(cacheKey, {
-          expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-          payload,
-        });
+        setBoundedDiscoveryCache(cacheKey, payload);
         res.setHeader('Vary', 'Origin');
+        res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
       }
 
       res.status(200).json(payload);

@@ -4,7 +4,7 @@ import { FinancialService } from '../services/financialService.js';
 import { logger } from '../lib/logger.js';
 
 export class DashboardController {
-  // Returns Studio Overview KPIs with strict 30-day bounding (Production Checklist #5)
+  // Returns Studio Overview KPIs using SQL aggregates (zero full-table JS loops)
   static async getOverview(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
@@ -61,17 +61,18 @@ export class DashboardController {
         });
         return;
       }
-      const now = new Date();
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-      const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
 
-      // Bounded queries avoiding N+1 loops (Production Checklist #2 & #5)
+      const now = new Date();
+      const startOfTodayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+      const endOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+
       const [
         totalClients,
         monthlyBookings,
         confirmedUpcoming,
-        allMonthlyPayments,
-        allMonthlyExpenses,
+        paymentsAgg,
+        expensesAgg,
       ] = await Promise.all([
         prisma.client.count({ where: { beauticianId } }),
         prisma.booking.count({
@@ -84,7 +85,7 @@ export class DashboardController {
           where: {
             beauticianId,
             status: { in: ['confirmed', 'in_progress'] },
-            bookingDate: { gte: now },
+            bookingDate: { gte: startOfTodayUtc },
           },
           take: 5,
           orderBy: { bookingDate: 'asc' },
@@ -92,34 +93,25 @@ export class DashboardController {
             client: { select: { name: true, phone: true } },
           },
         }),
-        prisma.payment.findMany({
+        prisma.payment.aggregate({
           where: {
             booking: { beauticianId },
             status: 'successful',
             receivedAt: { gte: startOfMonth, lte: endOfMonth },
           },
-          select: { amountPaise: true },
+          _sum: { amountPaise: true },
         }),
-        prisma.expense.findMany({
+        prisma.expense.aggregate({
           where: {
             beauticianId,
             expenseDate: { gte: startOfMonth, lte: endOfMonth },
           },
-          select: { amountPaise: true },
+          _sum: { amountPaise: true },
         }),
       ]);
 
-      // Calculate whole integer paise sums
-      let totalSalesPaise = 0n;
-      for (const p of allMonthlyPayments) {
-        totalSalesPaise += p.amountPaise;
-      }
-
-      let totalExpensesPaise = 0n;
-      for (const e of allMonthlyExpenses) {
-        totalExpensesPaise += e.amountPaise;
-      }
-
+      const totalSalesPaise = paymentsAgg._sum.amountPaise ?? 0n;
+      const totalExpensesPaise = expensesAgg._sum.amountPaise ?? 0n;
       const profitLedger = FinancialService.calculateNetProfit(totalSalesPaise, totalExpensesPaise);
 
       res.status(200).json({

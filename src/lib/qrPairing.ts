@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import QRCode from 'qrcode';
 import { logger } from './logger.js';
 import { prisma } from './prisma.js';
+import { isValidUuid } from './httpUtils.js';
 
 export interface PairingSession {
   sessionId: string;
@@ -13,6 +14,7 @@ export interface PairingSession {
   authPayload?: any;
 }
 
+const MAX_ACTIVE_QR_SESSIONS = 5_000;
 // In-memory active sessions map (backed by PostgreSQL qr_pairing_sessions table)
 const activeSessions = new Map<string, PairingSession>();
 
@@ -31,7 +33,7 @@ setInterval(async () => {
   } catch {
     // Silent catch for background cleanup
   }
-}, 60000);
+}, 60000).unref();
 
 export class QrPairingManager {
   private io: SocketIOServer;
@@ -61,6 +63,10 @@ export class QrPairingManager {
       status: 'pending',
     };
 
+    if (activeSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
+      const oldestKey = activeSessions.keys().next().value;
+      if (oldestKey) activeSessions.delete(oldestKey);
+    }
     activeSessions.set(sessionId, session);
 
     // Persist session to PostgreSQL so restarts or distributed instances never lose it
@@ -126,7 +132,7 @@ export class QrPairingManager {
 
       // Socket reconnecting or rejoining an existing active session
       socket.on('join_session', async ({ sessionId }: { sessionId: string }) => {
-        if (!sessionId) return;
+        if (!isValidUuid(sessionId)) return;
         socket.join(`session:${sessionId}`);
 
         // Update socketId mapping in memory and DB
@@ -166,6 +172,9 @@ export class QrPairingManager {
       beautician: any;
     }
   ): Promise<boolean> {
+    if (!isValidUuid(sessionId)) {
+      return false;
+    }
     const now = Date.now();
     let session = activeSessions.get(sessionId);
 
@@ -184,7 +193,11 @@ export class QrPairingManager {
             expiresAt: new Date(rows[0].expires_at).getTime(),
             status: rows[0].status,
           };
-          activeSessions.set(sessionId, session);
+          if (activeSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
+      const oldestKey = activeSessions.keys().next().value;
+      if (oldestKey) activeSessions.delete(oldestKey);
+    }
+    activeSessions.set(sessionId, session);
         }
       } catch (dbErr) {
         logger.error({ dbErr, sessionId }, 'Failed to query qr_pairing_sessions table');
@@ -242,6 +255,9 @@ export class QrPairingManager {
     user?: any;
     beautician?: any;
   }> {
+    if (!isValidUuid(sessionId)) {
+      return { status: 'invalid' };
+    }
     const now = Date.now();
     let session = activeSessions.get(sessionId);
 

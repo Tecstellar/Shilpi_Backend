@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 const CATEGORY_LABELS: Record<string, string> = {
   cosmetics: 'Makeup products',
@@ -37,10 +38,11 @@ export class ExpenseController {
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
+      const take = parsePositiveInt(req.query.limit, 100, 1, 200);
       const expenses = await prisma.expense.findMany({
         where: { beauticianId },
         orderBy: [{ expenseDate: 'desc' }, { createdAt: 'desc' }],
-        take: 100,
+        take,
       });
 
       const serialized = expenses.map((e) => ({
@@ -105,7 +107,11 @@ export class ExpenseController {
   static async update(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid expense ID.' } });
+        return;
+      }
       const parsed = CreateExpenseSchema.safeParse(req.body);
 
       if (!parsed.success) {
@@ -157,18 +163,21 @@ export class ExpenseController {
   static async remove(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid expense ID.' } });
+        return;
+      }
 
-      const existing = await prisma.expense.findFirst({
+      const result = await prisma.expense.deleteMany({
         where: { id, beauticianId },
       });
 
-      if (!existing) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Expense not found' } });
         return;
       }
 
-      await prisma.expense.delete({ where: { id: existing.id } });
       res.status(200).json({ success: true });
     } catch (error) {
       logger.error({ error }, 'Delete expense failed');

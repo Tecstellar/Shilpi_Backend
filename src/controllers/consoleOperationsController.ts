@@ -3,6 +3,9 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { clearAdminCache } from './adminController.js';
+import { clearDiscoveryCache } from './discoveryController.js';
+import { invalidateAuthStudioCache } from '../middleware/authMiddleware.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -33,7 +36,6 @@ const resetPasswordSchema = z.object({
   currentPassword: z.string().min(1).max(128),
   newPassword: z.string().min(6).max(128),
   actorEmail: z.string().trim().email().optional(),
-  fallbackHashForSuperAdmin: z.string().optional(),
 });
 
 const adSpendUpsertSchema = z.object({
@@ -209,18 +211,24 @@ export class ConsoleOperationsController {
       const actorEmail = (parsed.data.actorEmail || targetEmail).toLowerCase();
       const existingTarget = await prisma.adminConsoleUser.findUnique({ where: { email: targetEmail } });
 
-      // Check current password against target DB record, OR against actor DB record / env hash when acting as Super Admin
+      // Verify strictly against database hashes or server-configured bootstrap hash (never trust client-sent hashes)
       let authorized = false;
       if (existingTarget && verifyPasswordScrypt(parsed.data.currentPassword, existingTarget.passwordHash)) {
         authorized = true;
       } else if (actorEmail !== targetEmail) {
         const actorUser = await prisma.adminConsoleUser.findUnique({ where: { email: actorEmail } });
-        if (actorUser && verifyPasswordScrypt(parsed.data.currentPassword, actorUser.passwordHash)) {
+        if (
+          actorUser &&
+          actorUser.isActive &&
+          ['Super Admin', 'Admin'].includes(actorUser.role) &&
+          verifyPasswordScrypt(parsed.data.currentPassword, actorUser.passwordHash)
+        ) {
           authorized = true;
         }
       }
-      if (!authorized && parsed.data.fallbackHashForSuperAdmin) {
-        authorized = verifyPasswordScrypt(parsed.data.currentPassword, parsed.data.fallbackHashForSuperAdmin);
+      const envBootstrapHash = process.env.ADMIN_SUPER_PASSWORD_HASH;
+      if (!authorized && envBootstrapHash && verifyPasswordScrypt(parsed.data.currentPassword, envBootstrapHash)) {
+        authorized = true;
       }
 
       if (!authorized) {
@@ -257,10 +265,12 @@ export class ConsoleOperationsController {
   }
 
   // GET /api/v1/admin/ad-spend
-  static async listAdSpend(_req: Request, res: Response): Promise<void> {
+  static async listAdSpend(req: Request, res: Response): Promise<void> {
     try {
+      const take = parsePositiveInt(req.query.limit, 365, 1, 1000);
       const rows = await prisma.adSpendLog.findMany({
         orderBy: { dateIso: 'desc' },
+        take,
       });
       res.status(200).json({ success: true, count: rows.length, data: rows });
     } catch (error) {
@@ -302,11 +312,16 @@ export class ConsoleOperationsController {
   // GET /api/v1/admin/call-logs
   static async listCallLogs(req: Request, res: Response): Promise<void> {
     try {
-      const beauticianId = req.query.beauticianId ? String(req.query.beauticianId) : undefined;
+      const beauticianId = req.query.beauticianId ? String(req.query.beauticianId).trim() : undefined;
+      if (beauticianId && !isValidUuid(beauticianId)) {
+        res.status(400).json({ success: false, message: 'Invalid beauticianId query parameter' });
+        return;
+      }
+      const take = parsePositiveInt(req.query.limit, 500, 1, 500);
       const rows = await prisma.merchantCallLog.findMany({
         where: beauticianId ? { beauticianId } : undefined,
         orderBy: { createdAt: 'desc' },
-        take: 500,
+        take,
       });
       res.status(200).json({ success: true, count: rows.length, data: rows });
     } catch (error) {
@@ -353,9 +368,9 @@ export class ConsoleOperationsController {
   // PATCH /api/v1/admin/shops/:id/subscription
   static async upgradeShopSubscription(req: Request, res: Response): Promise<void> {
     try {
-      const beauticianId = String(req.params.id || '');
+      const beauticianId = String(req.params.id || '').trim();
       const parsed = subscriptionUpgradeSchema.safeParse(req.body);
-      if (!parsed.success || !beauticianId) {
+      if (!parsed.success || !isValidUuid(beauticianId)) {
         res.status(400).json({ success: false, message: 'Invalid subscription upgrade payload' });
         return;
       }
@@ -371,8 +386,8 @@ export class ConsoleOperationsController {
           status: 'active',
           currentPeriodStart: new Date(`${d.subStart}T00:00:00Z`),
           currentPeriodEnd: new Date(`${d.subEnd}T23:59:59Z`),
-          clientLimit: isFree ? 15 : 5000,
-          galleryLimit: isFree ? 20 : 2000,
+          clientLimit: isFree ? 20 : 5000,
+          galleryLimit: isFree ? 10 : 2000,
         },
         create: {
           beauticianId,
@@ -380,12 +395,13 @@ export class ConsoleOperationsController {
           status: 'active',
           currentPeriodStart: new Date(`${d.subStart}T00:00:00Z`),
           currentPeriodEnd: new Date(`${d.subEnd}T23:59:59Z`),
-          clientLimit: isFree ? 15 : 5000,
-          galleryLimit: isFree ? 20 : 2000,
+          clientLimit: isFree ? 20 : 5000,
+          galleryLimit: isFree ? 10 : 2000,
         },
       });
 
       clearAdminCache();
+      clearDiscoveryCache();
       res.status(200).json({ success: true, data: sub });
     } catch (error) {
       console.error('upgradeShopSubscription error:', error);
@@ -396,9 +412,9 @@ export class ConsoleOperationsController {
   // PATCH /api/v1/admin/shops/:id
   static async updateShopProfile(req: Request, res: Response): Promise<void> {
     try {
-      const beauticianId = String(req.params.id || '');
+      const beauticianId = String(req.params.id || '').trim();
       const parsed = updateShopProfileSchema.safeParse(req.body);
-      if (!parsed.success || !beauticianId) {
+      if (!parsed.success || !isValidUuid(beauticianId)) {
         res.status(400).json({ success: false, message: 'Invalid studio update payload.' });
         return;
       }
@@ -431,8 +447,8 @@ export class ConsoleOperationsController {
             update: {
               tier: isPro ? 'pro_annual' : 'free',
               status: 'active',
-              clientLimit: isPro ? 5000 : 15,
-              galleryLimit: isPro ? 2000 : 20,
+              clientLimit: isPro ? 5000 : 20,
+              galleryLimit: isPro ? 2000 : 10,
             },
             create: {
               beauticianId,
@@ -440,8 +456,8 @@ export class ConsoleOperationsController {
               status: 'active',
               currentPeriodStart: now,
               currentPeriodEnd: nextYear,
-              clientLimit: isPro ? 5000 : 15,
-              galleryLimit: isPro ? 2000 : 20,
+              clientLimit: isPro ? 5000 : 20,
+              galleryLimit: isPro ? 2000 : 10,
             },
           });
         }
@@ -449,6 +465,8 @@ export class ConsoleOperationsController {
         return shop;
       });
 
+      invalidateAuthStudioCache(beauticianId);
+      clearDiscoveryCache();
       clearAdminCache();
       res.status(200).json({ success: true, data: updated });
     } catch (error: any) {
@@ -461,9 +479,9 @@ export class ConsoleOperationsController {
   // DELETE /api/v1/admin/shops/:id
   static async deleteShopAccount(req: Request, res: Response): Promise<void> {
     try {
-      const beauticianId = String(req.params.id || '');
-      if (!beauticianId) {
-        res.status(400).json({ success: false, message: 'Studio ID is required.' });
+      const beauticianId = String(req.params.id || '').trim();
+      if (!isValidUuid(beauticianId)) {
+        res.status(400).json({ success: false, message: 'Invalid studio ID.' });
         return;
       }
 
@@ -504,6 +522,8 @@ export class ConsoleOperationsController {
         await tx.beautician.delete({ where: { id: beauticianId } });
       });
 
+      invalidateAuthStudioCache(beauticianId);
+      clearDiscoveryCache();
       clearAdminCache();
       res.status(200).json({ success: true, message: `Deleted ${existing.businessName} from database.` });
     } catch (error) {

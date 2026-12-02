@@ -2,28 +2,35 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { FinancialService } from '../services/financialService.js';
+import { FREE_PLAN_LIMITS, SubscriptionService } from '../services/subscriptionService.js';
 import { logger } from '../lib/logger.js';
+import { isValidUuid, parsePositiveInt } from '../lib/httpUtils.js';
 
 const CreateBookingSchema = z.object({
   clientId: z.string().uuid(),
   bookingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
   startTime: z.string().optional(),
   endTime: z.string().optional(),
-  eventLocation: z.string().optional(),
+  eventLocation: z.string().max(500).optional(),
   advancePaidPaise: z.number().int().nonnegative().default(0),
-  notes: z.string().optional(),
-  items: z.array(
-    z.object({
-      servicePackageId: z.string().uuid().optional(),
-      customTitle: z.string().min(2).max(120),
-      quantity: z.number().int().min(1).default(1),
-      unitPricePaise: z.number().int().nonnegative(),
-    })
-  ).min(1, 'Booking must have at least one service item'),
+  notes: z.string().max(2000).optional(),
+  items: z
+    .array(
+      z.object({
+        servicePackageId: z.string().uuid().optional(),
+        customTitle: z.string().trim().min(2).max(120),
+        quantity: z.number().int().min(1).max(100).default(1),
+        unitPricePaise: z.number().int().nonnegative(),
+      })
+    )
+    .min(1, 'Booking must have at least one service item')
+    .max(50),
 });
 
+const BookingStatusEnum = z.enum(['enquiry', 'confirmed', 'in_progress', 'completed', 'cancelled']);
+
 const UpdateStatusSchema = z.object({
-  status: z.enum(['enquiry', 'confirmed', 'in_progress', 'completed', 'cancelled']),
+  status: BookingStatusEnum,
 });
 
 const RecordPaymentSchema = z.object({
@@ -33,26 +40,57 @@ const RecordPaymentSchema = z.object({
   notes: z.string().max(300).optional(),
 });
 
+class HttpDomainError extends Error {
+  constructor(
+    public statusCode: number,
+    public code: string,
+    message: string,
+    public extra?: Record<string, any>
+  ) {
+    super(message);
+  }
+}
+
 export class BookingController {
-  // List bookings with tenant isolation (Checklist #5: Bounded range & index-friendly)
+  // List bookings with tenant isolation and safe pagination
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const { status, fromDate, toDate, limit = '50', page = '1' } = req.query;
+      const { status, fromDate, toDate } = req.query;
 
-      const take = Math.min(100, Math.max(1, parseInt(limit as string, 10)));
-      const skip = (Math.max(1, parseInt(page as string, 10)) - 1) * take;
+      const take = parsePositiveInt(req.query.limit, 50, 1, 100);
+      const page = parsePositiveInt(req.query.page, 1, 1, 10_000);
+      const skip = (page - 1) * take;
 
       const where: any = { beauticianId };
 
       if (status) {
-        where.status = status;
+        const parsedStatus = BookingStatusEnum.safeParse(status);
+        if (!parsedStatus.success) {
+          res.status(400).json({ success: false, error: { message: 'Invalid booking status filter.' } });
+          return;
+        }
+        where.status = parsedStatus.data;
       }
 
       if (fromDate || toDate) {
         where.bookingDate = {};
-        if (fromDate) where.bookingDate.gte = new Date(fromDate as string);
-        if (toDate) where.bookingDate.lte = new Date(toDate as string);
+        if (fromDate) {
+          const d = new Date(String(fromDate));
+          if (Number.isNaN(d.getTime())) {
+            res.status(400).json({ success: false, error: { message: 'Invalid fromDate filter.' } });
+            return;
+          }
+          where.bookingDate.gte = d;
+        }
+        if (toDate) {
+          const d = new Date(String(toDate));
+          if (Number.isNaN(d.getTime())) {
+            res.status(400).json({ success: false, error: { message: 'Invalid toDate filter.' } });
+            return;
+          }
+          where.bookingDate.lte = d;
+        }
       }
 
       const [total, bookings] = await Promise.all([
@@ -69,7 +107,6 @@ export class BookingController {
         }),
       ]);
 
-      // Format BigInt fields for JSON serialization
       const serialized = bookings.map((b) => ({
         ...b,
         totalAmountPaise: b.totalAmountPaise.toString(),
@@ -87,7 +124,7 @@ export class BookingController {
       res.status(200).json({
         success: true,
         data: serialized,
-        pagination: { total, page: parseInt(page as string, 10), limit: take },
+        pagination: { total, page, limit: take },
       });
     } catch (error) {
       logger.error({ error }, 'List bookings failed');
@@ -95,7 +132,7 @@ export class BookingController {
     }
   }
 
-  // Create booking with whole-integer paise financial ledger
+  // Create booking atomically with tenant lock to enforce Free plan limit safely under concurrency
   static async create(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
@@ -106,72 +143,91 @@ export class BookingController {
         return;
       }
 
-      const { clientId, bookingDate, startTime, endTime, eventLocation, advancePaidPaise, notes, items } = parsed.data;
+      const { clientId, bookingDate, startTime, endTime, eventLocation, advancePaidPaise, notes, items } =
+        parsed.data;
 
-      // Verify client belongs to this beautician (Tenant Boundary check)
-      const client = await prisma.client.findFirst({
-        where: { id: clientId, beauticianId },
-      });
-
-      if (!client) {
-        res.status(404).json({ success: false, error: { message: 'Client not found in your directory' } });
+      const parsedStartTime = startTime ? new Date(startTime) : null;
+      const parsedEndTime = endTime ? new Date(endTime) : null;
+      if ((parsedStartTime && Number.isNaN(parsedStartTime.getTime())) || (parsedEndTime && Number.isNaN(parsedEndTime.getTime()))) {
+        res.status(400).json({ success: false, error: { message: 'Invalid start or end time format.' } });
         return;
       }
 
-      // Compute total and dues in whole integer paise
       const calcItems = items.map((i) => ({
         unitPricePaise: BigInt(i.unitPricePaise),
         quantity: i.quantity,
       }));
-
       const ledger = FinancialService.calculateBookingLedger(calcItems, BigInt(advancePaidPaise));
 
-      // Atomic transaction: create booking and items
-      const booking = await prisma.$transaction(async (tx) => {
-        const createdBooking = await tx.booking.create({
-          data: {
-            beauticianId,
-            clientId,
-            bookingDate: new Date(bookingDate),
-            startTime: startTime ? new Date(startTime) : null,
-            endTime: endTime ? new Date(endTime) : null,
-            eventLocation,
-            totalAmountPaise: ledger.totalPaise,
-            advancePaidPaise: ledger.advancePaidPaise,
-            balanceDuePaise: ledger.balanceDuePaise,
-            status: ledger.advancePaidPaise > 0n ? 'confirmed' : 'enquiry',
-            notes,
-            items: {
-              create: items.map((item) => ({
-                servicePackageId: item.servicePackageId,
-                customTitle: item.customTitle,
-                quantity: item.quantity,
-                unitPricePaise: BigInt(item.unitPricePaise),
-                totalPricePaise: BigInt(item.unitPricePaise) * BigInt(item.quantity),
-              })),
-            },
-          },
-          include: {
-            client: true,
-            items: true,
-          },
-        });
+      const booking = await prisma.$transaction(
+        async (tx) => {
+          // Serialize per-studio order limit checks under concurrent requests
+          await tx.$executeRaw`SELECT id FROM beauticians WHERE id = ${beauticianId}::uuid FOR UPDATE`;
 
-        // If advance paid, record payment ledger entry
-        if (ledger.advancePaidPaise > 0n) {
-          await tx.payment.create({
+          const client = await tx.client.findFirst({
+            where: { id: clientId, beauticianId },
+            select: { id: true },
+          });
+
+          if (!client) {
+            throw new HttpDomainError(404, 'CLIENT_NOT_FOUND', 'Client not found in your directory');
+          }
+
+          const sub = await SubscriptionService.getStudioSummary(beauticianId, tx);
+          if (!sub.isPremium && sub.usage.orders >= FREE_PLAN_LIMITS.orders) {
+            throw new HttpDomainError(
+              403,
+              'FREE_PLAN_ORDER_LIMIT',
+              `Free plan limit of ${FREE_PLAN_LIMITS.orders} orders reached. Please upgrade to Pro to create an order.`,
+              { limit: FREE_PLAN_LIMITS.orders, used: sub.usage.orders }
+            );
+          }
+
+          const createdBooking = await tx.booking.create({
             data: {
-              bookingId: createdBooking.id,
-              amountPaise: ledger.advancePaidPaise,
-              paymentMode: 'cash',
-              status: 'successful',
-              notes: 'Advance booking deposit',
+              beauticianId,
+              clientId,
+              bookingDate: new Date(`${bookingDate}T00:00:00.000Z`),
+              startTime: parsedStartTime,
+              endTime: parsedEndTime,
+              eventLocation,
+              totalAmountPaise: ledger.totalPaise,
+              advancePaidPaise: ledger.advancePaidPaise,
+              balanceDuePaise: ledger.balanceDuePaise,
+              status: ledger.advancePaidPaise > 0n ? 'confirmed' : 'enquiry',
+              notes,
+              items: {
+                create: items.map((item) => ({
+                  servicePackageId: item.servicePackageId,
+                  customTitle: item.customTitle,
+                  quantity: item.quantity,
+                  unitPricePaise: BigInt(item.unitPricePaise),
+                  totalPricePaise: BigInt(item.unitPricePaise) * BigInt(item.quantity),
+                })),
+              },
+            },
+            include: {
+              client: true,
+              items: true,
             },
           });
-        }
 
-        return createdBooking;
-      }, { maxWait: 10000, timeout: 25000 });
+          if (ledger.advancePaidPaise > 0n) {
+            await tx.payment.create({
+              data: {
+                bookingId: createdBooking.id,
+                amountPaise: ledger.advancePaidPaise,
+                paymentMode: 'cash',
+                status: 'successful',
+                notes: 'Advance booking deposit',
+              },
+            });
+          }
+
+          return createdBooking;
+        },
+        { maxWait: 10000, timeout: 25000 }
+      );
 
       res.status(201).json({
         success: true,
@@ -188,37 +244,49 @@ export class BookingController {
           })),
         },
       });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof HttpDomainError) {
+        res.status(error.statusCode).json({
+          success: false,
+          error: { code: error.code, message: error.message, ...(error.extra || {}) },
+        });
+        return;
+      }
       logger.error({ error }, 'Create booking failed');
       res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }
   }
 
-  // Update status (e.g. mark completed)
   static async updateStatus(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
-      const parsed = UpdateStatusSchema.safeParse(req.body);
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid booking ID.' } });
+        return;
+      }
 
+      const parsed = UpdateStatusSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ success: false, error: parsed.error.format() });
         return;
       }
 
-      const booking = await prisma.booking.findFirst({
+      const result = await prisma.booking.updateMany({
         where: { id, beauticianId },
+        data: { status: parsed.data.status },
       });
 
-      if (!booking) {
+      if (result.count === 0) {
         res.status(404).json({ success: false, error: { message: 'Booking not found' } });
         return;
       }
 
-      const updated = await prisma.booking.update({
-        where: { id },
-        data: { status: parsed.data.status },
-      });
+      const updated = await prisma.booking.findUnique({ where: { id } });
+      if (!updated) {
+        res.status(404).json({ success: false, error: { message: 'Booking not found' } });
+        return;
+      }
 
       res.status(200).json({
         success: true,
@@ -235,42 +303,52 @@ export class BookingController {
     }
   }
 
-  // Record a full or partial payment against an existing booking
+  // Record a full or partial payment with row-level FOR UPDATE lock to prevent double-payment races
   static async recordPayment(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      const id = req.params.id as string;
-      const parsed = RecordPaymentSchema.safeParse(req.body ?? {});
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid booking ID.' } });
+        return;
+      }
 
+      const parsed = RecordPaymentSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({ success: false, error: parsed.error.format() });
         return;
       }
 
-      const booking = await prisma.booking.findFirst({
-        where: { id, beauticianId },
-      });
-
-      if (!booking) {
-        res.status(404).json({ success: false, error: { message: 'Booking not found' } });
-        return;
-      }
-
-      const remainingPaise =
-        booking.totalAmountPaise > booking.advancePaidPaise
-          ? booking.totalAmountPaise - booking.advancePaidPaise
-          : 0n;
-
-      const requestedPaise = parsed.data.markFullyPaid
-        ? remainingPaise
-        : parsed.data.amountPaise !== undefined
-        ? BigInt(parsed.data.amountPaise)
-        : remainingPaise;
-
-      const payPaise = requestedPaise > remainingPaise ? remainingPaise : requestedPaise;
-
       const updated = await prisma.$transaction(
         async (tx) => {
+          // Lock booking row before reading balance & appending payment
+          const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM bookings
+            WHERE id = ${id}::uuid AND beautician_id = ${beauticianId}::uuid
+            FOR UPDATE
+          `;
+          if (!lockedRows.length) {
+            throw new HttpDomainError(404, 'BOOKING_NOT_FOUND', 'Booking not found');
+          }
+
+          const booking = await tx.booking.findUnique({ where: { id } });
+          if (!booking) {
+            throw new HttpDomainError(404, 'BOOKING_NOT_FOUND', 'Booking not found');
+          }
+
+          const remainingPaise =
+            booking.totalAmountPaise > booking.advancePaidPaise
+              ? booking.totalAmountPaise - booking.advancePaidPaise
+              : 0n;
+
+          const requestedPaise = parsed.data.markFullyPaid
+            ? remainingPaise
+            : parsed.data.amountPaise !== undefined
+            ? BigInt(parsed.data.amountPaise)
+            : remainingPaise;
+
+          const payPaise = requestedPaise > remainingPaise ? remainingPaise : requestedPaise;
+
           if (payPaise > 0n) {
             await tx.payment.create({
               data: {
@@ -312,7 +390,14 @@ export class BookingController {
           balanceDuePaise: updated.balanceDuePaise.toString(),
         },
       });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof HttpDomainError) {
+        res.status(error.statusCode).json({
+          success: false,
+          error: { code: error.code, message: error.message },
+        });
+        return;
+      }
       logger.error({ error }, 'Record booking payment failed');
       res.status(500).json({ success: false, error: { message: 'Internal server error' } });
     }

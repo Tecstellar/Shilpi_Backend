@@ -5,9 +5,10 @@ import { prisma } from '../lib/prisma.js';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { logger } from '../lib/logger.js';
+import { isValidUuid } from '../lib/httpUtils.js';
 
 const AuthorizeQrSchema = z.object({
-  sessionId: z.string().min(1),
+  sessionId: z.string().uuid('Invalid QR session identifier.'),
 });
 
 export let qrPairingManagerInstance: QrPairingManager | null = null;
@@ -45,9 +46,9 @@ export class QrPairingController {
    */
   static async getStatus(req: Request, res: Response): Promise<void> {
     try {
-      const sessionId = (req.query.sessionId as string) || (req.params.sessionId as string);
-      if (!sessionId) {
-        res.status(400).json({ success: false, error: { message: 'Missing sessionId parameter' } });
+      const sessionId = String((req.query.sessionId as string) || (req.params.sessionId as string) || '').trim();
+      if (!isValidUuid(sessionId)) {
+        res.status(400).json({ success: false, error: { message: 'Invalid or missing sessionId parameter' } });
         return;
       }
 
@@ -91,8 +92,8 @@ export class QrPairingController {
         include: { beautician: true },
       });
 
-      if (!user) {
-        res.status(404).json({ success: false, error: { message: 'User not found' } });
+      if (!user || user.beautician?.status === 'suspended') {
+        res.status(403).json({ success: false, error: { message: 'User or studio account unavailable.' } });
         return;
       }
 
