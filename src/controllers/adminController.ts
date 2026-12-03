@@ -15,7 +15,6 @@ const adminCache = new Map<string, CacheEntry>();
 const backgroundRefreshing = new Set<string>();
 const inflightComputes = new Map<string, Promise<any>>();
 let warmTimerStarted = false;
-let indexesEnsured = false;
 
 function runDeduplicated<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const existing = inflightComputes.get(key) as Promise<T> | undefined;
@@ -65,20 +64,6 @@ export function clearAdminCache(cacheKey?: string): void {
     return;
   }
   adminCache.clear();
-}
-
-export async function ensureAdminIndexes(): Promise<void> {
-  if (indexesEnsured) return;
-  indexesEnsured = true;
-  try {
-    await Promise.allSettled([
-      prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_beauticians_city ON beauticians(city)'),
-      prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)'),
-      prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS idx_merchant_call_logs_response_date ON merchant_call_logs(response_date)'),
-    ]);
-  } catch {
-    indexesEnsured = false;
-  }
 }
 
 export async function warmAdminCaches(): Promise<void> {

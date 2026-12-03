@@ -1,0 +1,36 @@
+name: Shilpi Backend CI & Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Prisma schema & generate client
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      - name: Typecheck & build
+        run: |
+          npx tsc --noEmit
+          npm run build
+
+      - name: Security audit (fail on critical runtime vulnerabilities)
+        run: |
+          npm audit --omit=dev --audit-level=critical
+          npm audit --audit-level=high || true

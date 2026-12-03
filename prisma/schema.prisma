@@ -128,9 +128,10 @@ model Beautician {
   deviceTokens    DeviceToken[]
   popupDismissals InAppPopupDismissal[]
   supportTickets  SupportTicket[]
+  refreshTokens   RefreshToken[]
 
   @@index([status])
-  @@index([city])
+  @@index([city], map: "idx_beauticians_city")
   @@index([createdAt])
   @@index([status, createdAt])
   @@map("beauticians")
@@ -148,6 +149,7 @@ model User {
 
   beautician   Beautician @relation(fields: [beauticianId], references: [id], onDelete: Cascade)
   auditLogs    AuditLog[]
+  refreshTokens RefreshToken[]
 
   @@index([beauticianId])
   @@map("users")
@@ -420,7 +422,7 @@ model AuditLog {
   user         User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([beauticianId, timestamp])
-  @@index([timestamp])
+  @@index([timestamp], map: "idx_audit_logs_timestamp")
   @@map("audit_logs")
 }
 
@@ -542,7 +544,7 @@ model MerchantCallLog {
   @@index([createdAt])
   @@index([employeeEmail])
   @@index([beauticianId])
-  @@index([responseDate])
+  @@index([responseDate], map: "idx_merchant_call_logs_response_date")
   @@map("merchant_call_logs")
 }
 
@@ -685,4 +687,62 @@ model SupportTicket {
   @@index([status, createdAt])
   @@index([beauticianId, replyPopupAckedAt])
   @@map("support_tickets")
+}
+
+// 28. Web Terminal QR Pairing Sessions (Cross-worker PostgreSQL backing)
+model QrPairingSession {
+  id          String   @id @db.VarChar(64)
+  socketId    String?  @map("socket_id") @db.VarChar(120)
+  status      String   @default("pending") @db.VarChar(24)
+  authPayload String?  @map("auth_payload") @db.Text
+  expiresAt   DateTime @map("expires_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([expiresAt], map: "idx_qr_pairing_sessions_expires_at")
+  @@map("qr_pairing_sessions")
+}
+
+// 29. Rotating Refresh Tokens (Supports multi-device sessions & instant logout revocation)
+model RefreshToken {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  beauticianId String    @map("beautician_id") @db.Uuid
+  familyId     String    @map("family_id") @db.Uuid
+  tokenHash    String    @unique @map("token_hash") @db.VarChar(128)
+  terminal     String    @default("app") @db.VarChar(24)
+  expiresAt    DateTime  @map("expires_at")
+  revokedAt    DateTime? @map("revoked_at")
+  replacedById String?   @map("replaced_by_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at")
+  lastUsedAt   DateTime? @map("last_used_at")
+
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  beautician   Beautician @relation(fields: [beauticianId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([beauticianId])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+// 30. Revoked Access Token JTIs (Immediate cross-worker revocation before 15m expiry)
+model RevokedAccessToken {
+  jti       String   @id @db.VarChar(64)
+  userId    String?  @map("user_id") @db.Uuid
+  expiresAt DateTime @map("expires_at")
+  revokedAt DateTime @default(now()) @map("revoked_at")
+
+  @@index([expiresAt])
+  @@map("revoked_access_tokens")
+}
+
+// 31. Shared Distributed Rate-Limit Buckets (Consistent across PM2 cluster workers)
+model RateLimitBucket {
+  bucketKey String   @id @map("bucket_key") @db.VarChar(160)
+  count     Int      @default(1)
+  resetAt   DateTime @map("reset_at")
+
+  @@index([resetAt])
+  @@map("rate_limit_buckets")
 }

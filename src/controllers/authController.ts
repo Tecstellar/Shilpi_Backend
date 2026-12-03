@@ -1,13 +1,13 @@
 import { Request, Response } from 'express';
-import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
-import { OtpService } from '../services/otpService.js';
 import { config } from '../config/index.js';
+import { OtpService } from '../services/otpService.js';
 import { logger } from '../lib/logger.js';
 import { FREE_PLAN_LIMITS, SubscriptionService } from '../services/subscriptionService.js';
 import { getClientIp } from '../lib/httpUtils.js';
 import { invalidateAuthStudioCache } from '../middleware/authMiddleware.js';
+import { issueSessionTokens, revokeSession, rotateRefreshToken } from '../lib/tokenService.js';
 import { clearDiscoveryCache } from './discoveryController.js';
 import { clearAdminCache } from './adminController.js';
 
@@ -69,6 +69,15 @@ const UpdateMeSchema = z.object({
   logoUri: z.string().max(5_000_000).optional().nullable(),
   activeTheme: z.enum(['signature', 'mehendi', 'kumkum', 'indigo']).optional(),
   themeMode: z.enum(['dark', 'light']).optional(),
+});
+
+const RefreshTokenSchema = z.object({
+  refreshToken: z.string().trim().min(20, 'Valid refreshToken is required.'),
+});
+
+const LogoutSchema = z.object({
+  refreshToken: z.string().trim().min(1).optional(),
+  allDevices: z.boolean().optional(),
 });
 
 export class AuthController {
@@ -154,17 +163,14 @@ export class AuthController {
         return;
       }
 
-      // Generate JWT Token
-      const token = jwt.sign(
-        {
-          userId: existingUser.id,
-          beauticianId: existingUser.beauticianId,
-          phone: existingUser.phone,
-          role: existingUser.role,
-        },
-        config.jwt.secret,
-        { expiresIn: '30d' }
-      );
+      // Issue short-lived access JWT + rotating refresh token
+      const sessionTokens = await issueSessionTokens({
+        userId: existingUser.id,
+        beauticianId: existingUser.beauticianId,
+        phone: existingUser.phone,
+        role: existingUser.role,
+        terminal: 'app',
+      });
 
       // Update last login and delete consumed OTP record immediately (single-use enforcement)
       await Promise.all([
@@ -178,7 +184,10 @@ export class AuthController {
       res.status(200).json({
         success: true,
         isNewUser: false,
-        token,
+        token: sessionTokens.accessToken,
+        accessToken: sessionTokens.accessToken,
+        refreshToken: sessionTokens.refreshToken,
+        expiresInSeconds: sessionTokens.expiresInSeconds,
         user: {
           id: existingUser.id,
           phone: existingUser.phone,
@@ -393,20 +402,20 @@ export class AuthController {
       clearAdminCache();
       invalidateAuthStudioCache(result.beautician.id);
 
-      const token = jwt.sign(
-        {
-          userId: result.user.id,
-          beauticianId: result.beautician.id,
-          phone: result.user.phone,
-          role: result.user.role,
-        },
-        config.jwt.secret,
-        { expiresIn: '30d' }
-      );
+      const sessionTokens = await issueSessionTokens({
+        userId: result.user.id,
+        beauticianId: result.beautician.id,
+        phone: result.user.phone,
+        role: result.user.role,
+        terminal: 'app',
+      });
 
       res.status(201).json({
         success: true,
-        token,
+        token: sessionTokens.accessToken,
+        accessToken: sessionTokens.accessToken,
+        refreshToken: sessionTokens.refreshToken,
+        expiresInSeconds: sessionTokens.expiresInSeconds,
         user: {
           id: result.user.id,
           phone: result.user.phone,
@@ -597,6 +606,7 @@ export class AuthController {
           await tx.deviceToken.deleteMany({ where: { beauticianId } });
           await tx.auditLog.deleteMany({ where: { beauticianId } });
           await tx.subscription.deleteMany({ where: { beauticianId } });
+          await tx.refreshToken.deleteMany({ where: { beauticianId } });
           if (userId) {
             await tx.user.deleteMany({ where: { id: userId } });
           }
@@ -620,6 +630,81 @@ export class AuthController {
     } catch (error) {
       logger.error({ error }, 'Account deletion failed');
       res.status(500).json({ success: false, error: { message: 'Failed to delete account' } });
+    }
+  }
+
+  /**
+   * POST /api/v1/auth/refresh
+   * Rotate a valid refresh token for a fresh 15m access token and new refresh token.
+   */
+  static async refresh(req: Request, res: Response): Promise<void> {
+    try {
+      const parsed = RefreshTokenSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'REFRESH_TOKEN_MISSING',
+            message: parsed.error.issues[0]?.message || 'Refresh token is required.',
+          },
+        });
+        return;
+      }
+
+      const rotated = await rotateRefreshToken(parsed.data.refreshToken);
+      if (!rotated.ok) {
+        const statusCode = rotated.code === 'STUDIO_SUSPENDED' ? 403 : 401;
+        res.status(statusCode).json({
+          success: false,
+          error: { code: rotated.code, message: rotated.message },
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        token: rotated.tokens.accessToken,
+        accessToken: rotated.tokens.accessToken,
+        refreshToken: rotated.tokens.refreshToken,
+        expiresInSeconds: rotated.tokens.expiresInSeconds,
+        user: rotated.user,
+        beautician: rotated.beautician,
+      });
+    } catch (error) {
+      logger.error({ error }, 'Token refresh failed');
+      res.status(500).json({ success: false, error: { message: 'Failed to refresh session.' } });
+    }
+  }
+
+  /**
+   * POST /api/v1/auth/logout
+   * Revoke the caller's access token JTI and refresh token family immediately.
+   */
+  static async logout(req: Request, res: Response): Promise<void> {
+    try {
+      const parsed = LogoutSchema.safeParse(req.body || {});
+      const authHeader = req.headers['authorization'];
+      const accessToken =
+        authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+      const result = await revokeSession({
+        accessToken,
+        refreshToken: parsed.success ? parsed.data.refreshToken : undefined,
+        allDevices: parsed.success ? Boolean(parsed.data.allDevices) : false,
+      });
+
+      if (result.beauticianId) {
+        invalidateAuthStudioCache(result.beauticianId);
+      }
+
+      res.status(200).json({
+        success: true,
+        revoked: result.revoked,
+        message: 'Logged out cleanly.',
+      });
+    } catch (error) {
+      logger.error({ error }, 'Logout failed');
+      res.status(500).json({ success: false, error: { message: 'Logout failed.' } });
     }
   }
 }

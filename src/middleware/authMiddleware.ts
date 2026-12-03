@@ -10,6 +10,9 @@ export interface AuthenticatedUser {
   beauticianId: string;
   phone: string;
   role: string;
+  jti?: string;
+  sid?: string;
+  purpose?: string;
 }
 
 declare global {
@@ -50,12 +53,27 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       algorithms: ['HS256'],
     }) as AuthenticatedUser;
 
-    if (!decoded?.beauticianId || !isValidUuid(decoded.beauticianId)) {
+    if (decoded?.purpose === 'payu_checkout' || !decoded?.beauticianId || !isValidUuid(decoded.beauticianId)) {
       res.status(401).json({
         success: false,
         error: { code: 'TOKEN_INVALID', message: 'Invalid authentication token payload.' },
       });
       return;
+    }
+
+    // Immediate cross-worker logout revocation check via indexed PK lookup
+    if (decoded.jti) {
+      const revoked = await prisma.revokedAccessToken.findUnique({
+        where: { jti: decoded.jti },
+        select: { jti: true },
+      });
+      if (revoked) {
+        res.status(401).json({
+          success: false,
+          error: { code: 'TOKEN_REVOKED', message: 'Session has been logged out. Please sign in again.' },
+        });
+        return;
+      }
     }
 
     const now = Date.now();

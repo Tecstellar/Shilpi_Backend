@@ -8,7 +8,6 @@ import { SubscriptionService } from '../services/subscriptionService.js';
 import { getClientIp } from '../lib/httpUtils.js';
 import {
   SUBSCRIPTION_PLAN_CATALOG,
-  ensurePayuTransactionTable,
   extractTenDigitPhone,
   finalizePayuTransaction,
   generatePayuForwardHash,
@@ -734,7 +733,6 @@ export class SubscriptionController {
         return;
       }
 
-      await ensurePayuTransactionTable();
 
       const beautician = await prisma.beautician.findUnique({
         where: { id: beauticianId },
@@ -861,7 +859,6 @@ export class SubscriptionController {
         return;
       }
 
-      await ensurePayuTransactionTable();
 
       const tx = await prisma.subscriptionTransaction.findUnique({
         where: { txnid },
@@ -994,7 +991,6 @@ export class SubscriptionController {
 
   static async handlePayuCallback(req: Request, res: Response): Promise<void> {
     try {
-      await ensurePayuTransactionTable();
       const payload = req.method === 'GET' ? req.query : req.body || {};
 
       const txnid = String(payload.txnid || '').trim();
@@ -1259,7 +1255,6 @@ export class SubscriptionController {
 
   static async handlePayuWebhook(req: Request, res: Response): Promise<void> {
     try {
-      await ensurePayuTransactionTable();
       const payload = req.body || {};
       const txnid = String(payload.txnid || payload.merchantTransactionId || '').trim();
       const rawMihpayid = payload.mihpayid || payload.payuId;
@@ -1404,7 +1399,6 @@ export class SubscriptionController {
         return;
       }
 
-      await ensurePayuTransactionTable();
 
       let tx = await prisma.subscriptionTransaction.findFirst({
         where: { txnid, beauticianId },
@@ -1453,7 +1447,6 @@ export class SubscriptionController {
   static async getHistory(req: Request, res: Response): Promise<void> {
     try {
       const beauticianId = req.beauticianId!;
-      await ensurePayuTransactionTable();
 
       const recentPending = await prisma.subscriptionTransaction.findMany({
         where: {

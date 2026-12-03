@@ -10,11 +10,12 @@ import { logger } from './lib/logger.js';
 import { releaseDbConnections } from './lib/prisma.js';
 import { QrPairingManager } from './lib/qrPairing.js';
 import { setQrPairingManager } from './controllers/qrPairingController.js';
-import { ensureAdminIndexes, warmAdminCaches } from './controllers/adminController.js';
+import { warmAdminCaches } from './controllers/adminController.js';
 import { v1Router } from './routes/v1Router.js';
 import { createRateLimiter } from './middleware/rateLimitMiddleware.js';
 import { startPayuReconciliationJob } from './services/payuService.js';
 import { startBroadcastScheduler } from './services/engagementService.js';
+import { startAuthTokenCleanupJob } from './lib/tokenService.js';
 
 const app = express();
 const server = http.createServer(app);
@@ -145,9 +146,10 @@ app.use((req, res) => {
 server.listen(config.port, () => {
   logger.info(`SHILPI Node.js TypeScript API & WebSocket Server active on port ${config.port}`);
   logger.info(`Health endpoint available at http://localhost:${config.port}/api/v1/healthz`);
-  void ensureAdminIndexes().then(() => warmAdminCaches());
+  void warmAdminCaches();
   startPayuReconciliationJob();
   startBroadcastScheduler();
+  startAuthTokenCleanupJob();
 });
 
 // Graceful Shutdown Handler

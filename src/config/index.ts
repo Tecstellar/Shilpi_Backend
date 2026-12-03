@@ -7,8 +7,10 @@ export const config = {
   databaseUrl: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/shilpi_db?schema=public',
   jwt: {
     secret: process.env.JWT_SECRET || 'shilpi_super_secret_jwt_key_development_32chars_min',
-    expiresIn: process.env.JWT_EXPIRES_IN || '30d',
+    expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m',
+    refreshExpiresDays: Math.max(1, parseInt(process.env.REFRESH_TOKEN_EXPIRES_DAYS || '30', 10)),
   },
+  redisUrl: (process.env.REDIS_URL || '').trim(),
   adminApiKey: process.env.ADMIN_API_KEY || '',
   allowedOrigins: (
     process.env.ALLOWED_ORIGINS ||

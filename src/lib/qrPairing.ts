@@ -27,9 +27,10 @@ setInterval(async () => {
     }
   }
   try {
-    await prisma.$executeRawUnsafe(
-      'DELETE FROM qr_pairing_sessions WHERE expires_at < NOW() - INTERVAL \'5 minutes\''
-    );
+    const cutoff = new Date(now - 5 * 60 * 1000);
+    await prisma.qrPairingSession.deleteMany({
+      where: { expiresAt: { lt: cutoff } },
+    });
   } catch {
     // Silent catch for background cleanup
   }
@@ -71,14 +72,20 @@ export class QrPairingManager {
 
     // Persist session to PostgreSQL so restarts or distributed instances never lose it
     try {
-      await prisma.$executeRawUnsafe(
-        `INSERT INTO qr_pairing_sessions (id, socket_id, status, expires_at, created_at)
-         VALUES ($1, $2, 'pending', $3, NOW())
-         ON CONFLICT (id) DO UPDATE SET socket_id = $2, expires_at = $3, status = 'pending'`,
-        sessionId,
-        socketId || null,
-        new Date(expiresAt)
-      );
+      await prisma.qrPairingSession.upsert({
+        where: { id: sessionId },
+        create: {
+          id: sessionId,
+          socketId: socketId || null,
+          status: 'pending',
+          expiresAt: new Date(expiresAt),
+        },
+        update: {
+          socketId: socketId || null,
+          status: 'pending',
+          expiresAt: new Date(expiresAt),
+        },
+      });
     } catch (dbErr) {
       logger.warn({ error: dbErr }, 'Could not persist QR session to PostgreSQL, using memory store');
     }
@@ -168,6 +175,8 @@ export class QrPairingManager {
     sessionId: string,
     authPayload: {
       token: string;
+      refreshToken?: string;
+      expiresInSeconds?: number;
       user: any;
       beautician: any;
     }
@@ -181,23 +190,23 @@ export class QrPairingManager {
     // If not in memory, check PostgreSQL (handles cross-process, PM2 cluster, or server restart)
     if (!session) {
       try {
-        const rows: any[] = await prisma.$queryRawUnsafe(
-          `SELECT id, socket_id, status, expires_at FROM qr_pairing_sessions WHERE id = $1 AND expires_at > NOW()`,
-          sessionId
-        );
-        if (rows && rows.length > 0) {
+        const row = await prisma.qrPairingSession.findFirst({
+          where: { id: sessionId, expiresAt: { gt: new Date(now) } },
+          select: { id: true, socketId: true, status: true, expiresAt: true },
+        });
+        if (row) {
           session = {
-            sessionId: rows[0].id,
-            socketId: rows[0].socket_id,
+            sessionId: row.id,
+            socketId: row.socketId,
             createdAt: now,
-            expiresAt: new Date(rows[0].expires_at).getTime(),
-            status: rows[0].status,
+            expiresAt: row.expiresAt.getTime(),
+            status: row.status as PairingSession['status'],
           };
           if (activeSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
-      const oldestKey = activeSessions.keys().next().value;
-      if (oldestKey) activeSessions.delete(oldestKey);
-    }
-    activeSessions.set(sessionId, session);
+            const oldestKey = activeSessions.keys().next().value;
+            if (oldestKey) activeSessions.delete(oldestKey);
+          }
+          activeSessions.set(sessionId, session);
         }
       } catch (dbErr) {
         logger.error({ dbErr, sessionId }, 'Failed to query qr_pairing_sessions table');
@@ -221,11 +230,13 @@ export class QrPairingManager {
 
     // Persist paired state in PostgreSQL
     try {
-      await prisma.$executeRawUnsafe(
-        `UPDATE qr_pairing_sessions SET status = 'paired', auth_payload = $1 WHERE id = $2`,
-        JSON.stringify(authPayload),
-        sessionId
-      );
+      await prisma.qrPairingSession.update({
+        where: { id: sessionId },
+        data: {
+          status: 'paired',
+          authPayload: JSON.stringify(authPayload),
+        },
+      });
     } catch (dbErr) {
       logger.warn({ dbErr, sessionId }, 'Could not update paired state in PostgreSQL');
     }
@@ -234,6 +245,8 @@ export class QrPairingManager {
     this.io.to(`session:${sessionId}`).emit('pairing_authenticated', {
       success: true,
       token: authPayload.token,
+      refreshToken: authPayload.refreshToken,
+      expiresInSeconds: authPayload.expiresInSeconds,
       user: authPayload.user,
       beautician: authPayload.beautician,
       pairedAt: new Date().toISOString(),
@@ -252,6 +265,7 @@ export class QrPairingManager {
     status: 'pending' | 'paired' | 'expired' | 'invalid';
     expiresInSeconds?: number;
     token?: string;
+    refreshToken?: string;
     user?: any;
     beautician?: any;
   }> {
@@ -267,6 +281,8 @@ export class QrPairingManager {
         return {
           status: 'paired',
           token: session.authPayload.token,
+          refreshToken: session.authPayload.refreshToken,
+          expiresInSeconds: session.authPayload.expiresInSeconds,
           user: session.authPayload.user,
           beautician: session.authPayload.beautician,
         };
@@ -282,20 +298,21 @@ export class QrPairingManager {
 
     // 2. Fallback to PostgreSQL
     try {
-      const rows: any[] = await prisma.$queryRawUnsafe(
-        `SELECT status, auth_payload, expires_at FROM qr_pairing_sessions WHERE id = $1`,
-        sessionId
-      );
-      if (rows && rows.length > 0) {
-        const row = rows[0];
-        const expiresAt = new Date(row.expires_at).getTime();
+      const row = await prisma.qrPairingSession.findUnique({
+        where: { id: sessionId },
+        select: { status: true, authPayload: true, expiresAt: true },
+      });
+      if (row) {
+        const expiresAt = row.expiresAt.getTime();
 
-        if (row.status === 'paired' && row.auth_payload) {
+        if (row.status === 'paired' && row.authPayload) {
           try {
-            const payload = typeof row.auth_payload === 'string' ? JSON.parse(row.auth_payload) : row.auth_payload;
+            const payload = typeof row.authPayload === 'string' ? JSON.parse(row.authPayload) : row.authPayload;
             return {
               status: 'paired',
               token: payload.token,
+              refreshToken: payload.refreshToken,
+              expiresInSeconds: payload.expiresInSeconds,
               user: payload.user,
               beautician: payload.beautician,
             };

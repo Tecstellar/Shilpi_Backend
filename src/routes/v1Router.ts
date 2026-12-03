@@ -94,6 +94,8 @@ v1Router.get('/discovery/beauticians', discoveryLimiter, DiscoveryController.get
 v1Router.post('/auth/otp/send', otpSendLimiter, AuthController.sendOtp);
 v1Router.post('/auth/otp/verify', authActionLimiter, AuthController.verifyOtp);
 v1Router.post('/auth/register', authActionLimiter, AuthController.register);
+v1Router.post('/auth/refresh', authActionLimiter, AuthController.refresh);
+v1Router.post('/auth/logout', authActionLimiter, AuthController.logout);
 v1Router.get('/auth/me', authenticateToken, AuthController.me);
 v1Router.patch('/auth/me', authenticateToken, AuthController.updateMe);
 v1Router.delete('/auth/account', authenticateToken, AuthController.deleteAccount);

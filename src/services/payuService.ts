@@ -39,60 +39,6 @@ export const SUBSCRIPTION_PLAN_CATALOG: Record<
   },
 };
 
-let tableInitPromise: Promise<void> | null = null;
-
-export function ensurePayuTransactionTable(): Promise<void> {
-  if (!tableInitPromise) {
-    tableInitPromise = (async () => {
-      try {
-        await prisma.$executeRawUnsafe(`
-          CREATE TABLE IF NOT EXISTS "subscription_transactions" (
-            "id" UUID NOT NULL DEFAULT gen_random_uuid(),
-            "beautician_id" UUID NOT NULL,
-            "txnid" VARCHAR(64) NOT NULL,
-            "mihpayid" VARCHAR(80),
-            "plan_months" INTEGER NOT NULL,
-            "tier" "SubscriptionTier" NOT NULL,
-            "amount_paise" BIGINT NOT NULL,
-            "amount_inr" VARCHAR(20) NOT NULL,
-            "gst_paise" BIGINT NOT NULL DEFAULT 0,
-            "status" VARCHAR(24) NOT NULL DEFAULT 'pending',
-            "payment_mode" VARCHAR(30),
-            "bank_ref_num" VARCHAR(100),
-            "error_message" TEXT,
-            "period_start" TIMESTAMP(3),
-            "period_end" TIMESTAMP(3),
-            "paid_at" TIMESTAMP(3),
-            "raw_response" JSONB,
-            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CONSTRAINT "subscription_transactions_pkey" PRIMARY KEY ("id"),
-            CONSTRAINT "subscription_transactions_beautician_id_fkey"
-              FOREIGN KEY ("beautician_id") REFERENCES "beauticians"("id")
-              ON DELETE CASCADE ON UPDATE CASCADE
-          )
-        `);
-        await prisma.$executeRawUnsafe(`
-          CREATE UNIQUE INDEX IF NOT EXISTS "subscription_transactions_txnid_key"
-            ON "subscription_transactions"("txnid")
-        `);
-        await prisma.$executeRawUnsafe(`
-          CREATE INDEX IF NOT EXISTS "subscription_transactions_beautician_id_created_at_idx"
-            ON "subscription_transactions"("beautician_id", "created_at")
-        `);
-        await prisma.$executeRawUnsafe(`
-          CREATE INDEX IF NOT EXISTS "subscription_transactions_status_created_at_idx"
-            ON "subscription_transactions"("status", "created_at")
-        `);
-      } catch (err) {
-        tableInitPromise = null;
-        logger.warn({ err }, 'Could not ensure subscription_transactions table');
-      }
-    })();
-  }
-  return tableInitPromise;
-}
-
 export function addCalendarMonths(base: Date, months: number): Date {
   const result = new Date(base.getTime());
   const originalDay = result.getDate();
@@ -258,8 +204,6 @@ export async function finalizePayuTransaction(params: {
   rawResponse?: any;
   ipAddress?: string;
 }) {
-  await ensurePayuTransactionTable();
-
   const normalizedPayuStatus = String(params.payuStatus || '').trim().toLowerCase();
   const mappedStatus =
     normalizedPayuStatus === 'success'
@@ -543,7 +487,6 @@ export async function handlePayuRefundOrChargeback(params: {
   rawResponse?: any;
   ipAddress?: string;
 }) {
-  await ensurePayuTransactionTable();
   const now = new Date();
 
   const result = await prisma.$transaction(async (tx) => {
@@ -634,7 +577,6 @@ export function startPayuReconciliationJob(): void {
 
   const runReconcile = async () => {
     try {
-      await ensurePayuTransactionTable();
       const now = Date.now();
       const twentyFourHoursAgo = new Date(now - 24 * 60 * 60 * 1000);
       const tenSecondsAgo = new Date(now - 10 * 1000);

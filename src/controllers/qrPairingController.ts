@@ -2,10 +2,9 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import { QrPairingManager } from '../lib/qrPairing.js';
 import { prisma } from '../lib/prisma.js';
-import jwt from 'jsonwebtoken';
-import { config } from '../config/index.js';
 import { logger } from '../lib/logger.js';
 import { isValidUuid } from '../lib/httpUtils.js';
+import { issueSessionTokens } from '../lib/tokenService.js';
 
 const AuthorizeQrSchema = z.object({
   sessionId: z.string().uuid('Invalid QR session identifier.'),
@@ -97,18 +96,14 @@ export class QrPairingController {
         return;
       }
 
-      // Generate dedicated Web session JWT token
-      const webToken = jwt.sign(
-        {
-          userId: user.id,
-          beauticianId: user.beauticianId,
-          phone: user.phone,
-          role: user.role,
-          terminal: 'web',
-        },
-        config.jwt.secret,
-        { expiresIn: '30d' }
-      );
+      // Generate short-lived Web access JWT + rotating refresh token
+      const sessionTokens = await issueSessionTokens({
+        userId: user.id,
+        beauticianId: user.beauticianId,
+        phone: user.phone,
+        role: user.role,
+        terminal: 'web',
+      });
 
       if (!qrPairingManagerInstance) {
         res.status(500).json({ success: false, error: { message: 'QR pairing engine not ready' } });
@@ -117,7 +112,9 @@ export class QrPairingController {
 
       // Push real-time authorization to web socket and persistent DB
       const success = await qrPairingManagerInstance.authorizeSession(sessionId, {
-        token: webToken,
+        token: sessionTokens.accessToken,
+        refreshToken: sessionTokens.refreshToken,
+        expiresInSeconds: sessionTokens.expiresInSeconds,
         user: {
           id: user.id,
           phone: user.phone,
