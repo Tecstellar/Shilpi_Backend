@@ -30,3 +30,13 @@ export function getClientIp(req: Request): string {
   }
   return req.socket?.remoteAddress || '127.0.0.1';
 }
+
+const DISALLOWED_NAME_SYMBOLS = /[@#$%^*=<>{}[\]\\|~`]/;
+
+/**
+ * Reject placeholder/injection symbols in person or studio display names.
+ */
+export function isValidDisplayName(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length >= 2 && !DISALLOWED_NAME_SYMBOLS.test(trimmed);
+}

@@ -108,10 +108,14 @@ model Beautician {
   city            String?           @db.VarChar(50)
   state           String?           @db.VarChar(50)
   pincode         String?           @db.VarChar(10)
+  experienceYears Int?              @map("experience_years")
+  latitude        Float?
+  longitude       Float?
   status          BeauticianStatus  @default(active)
   activeTheme     ThemeType         @default(signature) @map("active_theme")
   themeMode       String            @default("dark") @map("theme_mode") @db.VarChar(10)
   instagramHandle String?           @map("instagram_handle") @db.VarChar(50)
+  isTestAccount   Boolean           @default(false) @map("is_test_account")
   createdAt       DateTime          @default(now()) @map("created_at")
   updatedAt       DateTime          @updatedAt @map("updated_at")
 
@@ -131,6 +135,7 @@ model Beautician {
   refreshTokens   RefreshToken[]
 
   @@index([status])
+  @@index([isTestAccount])
   @@index([city], map: "idx_beauticians_city")
   @@index([createdAt])
   @@index([status, createdAt])
@@ -228,6 +233,8 @@ model Booking {
   startTime      DateTime?     @map("start_time")
   endTime        DateTime?     @map("end_time")
   eventLocation  String?       @map("event_location") @db.Text
+  venuePinUrl    String?       @map("venue_pin_url") @db.Text
+  discountPaise  BigInt        @default(0) @map("discount_paise")
   totalAmountPaise BigInt      @default(0) @map("total_amount_paise")
   advancePaidPaise BigInt      @default(0) @map("advance_paid_paise")
   balanceDuePaise  BigInt      @default(0) @map("balance_due_paise")
@@ -529,17 +536,23 @@ model MerchantCallLog {
   shopPhone       String   @map("shop_phone") @db.VarChar(20)
   employeeEmail   String   @map("employee_email") @db.VarChar(150)
   employeeName    String   @map("employee_name") @db.VarChar(120)
-  callStatus      String   @map("call_status") @db.VarChar(30)
-  responseType    String?  @map("response_type") @db.VarChar(30)
-  howHeard        String?  @map("how_heard") @db.VarChar(120)
-  demoStatus      String?  @map("demo_status") @db.VarChar(60)
-  serviceDoing    String?  @map("service_doing") @db.VarChar(180)
-  feedback        String?  @db.Text
-  notes           String?  @db.Text
-  durationSeconds Int      @default(0) @map("duration_seconds")
-  responseDate    String   @map("response_date") @db.VarChar(20)
-  followUpDate    String?  @map("follow_up_date") @db.VarChar(20)
-  createdAt       DateTime @default(now()) @map("created_at")
+  callStatus          String   @map("call_status") @db.VarChar(30)
+  responseType        String?  @map("response_type") @db.VarChar(30)
+  positiveLevel       String?  @map("positive_level") @db.VarChar(30)
+  howHeard            String?  @map("how_heard") @db.VarChar(120)
+  demoStatus          String?  @map("demo_status") @db.VarChar(60)
+  demoScheduledDate   String?  @map("demo_scheduled_date") @db.VarChar(20)
+  demoScheduledTime   String?  @map("demo_scheduled_time") @db.VarChar(20)
+  demoDurationMinutes Int?     @map("demo_duration_minutes")
+  serviceDoing        String?  @map("service_doing") @db.VarChar(180)
+  feedback            String?  @db.Text
+  notes               String?  @db.Text
+  durationSeconds     Int      @default(0) @map("duration_seconds")
+  responseDate        String   @map("response_date") @db.VarChar(20)
+  responseDateTime    String?  @map("response_date_time") @db.VarChar(40)
+  followUpDate        String?  @map("follow_up_date") @db.VarChar(20)
+  followUpPriority    String?  @map("follow_up_priority") @db.VarChar(20)
+  createdAt           DateTime @default(now()) @map("created_at")
 
   @@index([createdAt])
   @@index([employeeEmail])
@@ -745,4 +758,23 @@ model RateLimitBucket {
 
   @@index([resetAt])
   @@map("rate_limit_buckets")
+}
+
+// 32. End-Customer Discovery Accounts ("I'm looking for a beautician")
+model CustomerAccount {
+  id          String    @id @default(uuid()) @db.Uuid
+  phone       String    @unique @db.VarChar(15)
+  fullName    String    @map("full_name") @db.VarChar(120)
+  address     String?   @db.Text
+  city        String?   @db.VarChar(80)
+  pincode     String?   @db.VarChar(10)
+  latitude    Float?
+  longitude   Float?
+  lastLoginAt DateTime? @map("last_login_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@index([city])
+  @@index([pincode])
+  @@map("customer_accounts")
 }

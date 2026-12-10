@@ -155,6 +155,9 @@ export class DiscoveryController {
             pincode: true,
             profilePhotoUrl: true,
             businessTypes: true,
+            experienceYears: true,
+            latitude: true,
+            longitude: true,
             instagramHandle: true,
             createdAt: true,
             subscription: {
@@ -217,13 +220,25 @@ export class DiscoveryController {
 
         const isExactPincode = Boolean(searchPincode && b.pincode === searchPincode);
 
-        // Resolve geographic coordinates
-        const cKey = (b.city || 'coimbatore').toLowerCase().trim();
-        const baseCoords = CITY_COORDS[cKey] || { lat: 11.0168, lng: 76.9558 };
-        const latOffset = ((index % 5) - 2) * 0.012 + (index * 0.003);
-        const lngOffset = (((index * 3) % 5) - 2) * 0.014 - (index * 0.002);
-        const bLat = parseFloat((baseCoords.lat + latOffset).toFixed(6));
-        const bLng = parseFloat((baseCoords.lng + lngOffset).toFixed(6));
+        // Resolve geographic coordinates (prefer studio's stored coordinates when present)
+        let bLat: number;
+        let bLng: number;
+        if (
+          typeof b.latitude === 'number' &&
+          Number.isFinite(b.latitude) &&
+          typeof b.longitude === 'number' &&
+          Number.isFinite(b.longitude)
+        ) {
+          bLat = parseFloat(b.latitude.toFixed(6));
+          bLng = parseFloat(b.longitude.toFixed(6));
+        } else {
+          const cKey = (b.city || 'coimbatore').toLowerCase().trim();
+          const baseCoords = CITY_COORDS[cKey] || { lat: 11.0168, lng: 76.9558 };
+          const latOffset = ((index % 5) - 2) * 0.012 + (index * 0.003);
+          const lngOffset = (((index * 3) % 5) - 2) * 0.014 - (index * 0.002);
+          bLat = parseFloat((baseCoords.lat + latOffset).toFixed(6));
+          bLng = parseFloat((baseCoords.lng + lngOffset).toFixed(6));
+        }
 
         // Real Haversine Distance in KM from customer
         const distanceKm = haversineDistanceKm(customerLat!, customerLng!, bLat, bLng);
@@ -264,6 +279,7 @@ export class DiscoveryController {
           services,
           latitude: bLat,
           longitude: bLng,
+          experienceYears: typeof b.experienceYears === 'number' ? b.experienceYears : null,
           instagramHandle: b.instagramHandle || null,
           createdAt: b.createdAt,
         };

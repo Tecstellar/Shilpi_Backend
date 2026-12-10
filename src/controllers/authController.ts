@@ -10,22 +10,7 @@ import { invalidateAuthStudioCache } from '../middleware/authMiddleware.js';
 import { issueSessionTokens, revokeSession, rotateRefreshToken } from '../lib/tokenService.js';
 import { clearDiscoveryCache } from './discoveryController.js';
 import { clearAdminCache } from './adminController.js';
-
-const normalizeTenDigitIndianPhone = (raw: string): string => {
-  const compact = raw.replace(/[\s\-()]+/g, '');
-  if (/^\+91\d{10}$/.test(compact)) return compact;
-  if (/^91\d{10}$/.test(compact)) return `+${compact}`;
-  if (/^\d{10}$/.test(compact)) return `+91${compact}`;
-  return compact;
-};
-
-const TenDigitPhoneSchema = z
-  .string()
-  .trim()
-  .transform(normalizeTenDigitIndianPhone)
-  .refine((val) => /^\+91\d{10}$/.test(val), {
-    message: 'Please enter a valid 10-digit mobile number.',
-  });
+import { TenDigitPhoneSchema } from '../lib/phoneUtils.js';
 
 const SendOtpSchema = z.object({
   phone: TenDigitPhoneSchema,
@@ -44,6 +29,9 @@ const RegisterSchema = z.object({
   address: z.string().optional(),
   city: z.string().optional(),
   pincode: z.string().optional(),
+  experienceYears: z.coerce.number().int().min(0).max(60).optional().nullable(),
+  latitude: z.coerce.number().min(-90).max(90).optional().nullable(),
+  longitude: z.coerce.number().min(-180).max(180).optional().nullable(),
   logoUri: z.string().optional(),
   activeTheme: z.enum(['signature', 'mehendi', 'kumkum', 'indigo']).default('signature'),
   themeMode: z.enum(['dark', 'light']).default('dark'),
@@ -65,6 +53,9 @@ const UpdateMeSchema = z.object({
   city: z.string().trim().max(50).optional().nullable(),
   address: z.string().trim().max(500).optional().nullable(),
   pincode: z.string().trim().max(10).optional().nullable(),
+  experienceYears: z.coerce.number().int().min(0).max(60).optional().nullable(),
+  latitude: z.coerce.number().min(-90).max(90).optional().nullable(),
+  longitude: z.coerce.number().min(-180).max(180).optional().nullable(),
   phone: TenDigitPhoneSchema.optional(),
   logoUri: z.string().max(5_000_000).optional().nullable(),
   activeTheme: z.enum(['signature', 'mehendi', 'kumkum', 'indigo']).optional(),
@@ -223,6 +214,9 @@ export class AuthController {
         address,
         city,
         pincode,
+        experienceYears,
+        latitude,
+        longitude,
         logoUri,
         activeTheme,
         themeMode,
@@ -308,6 +302,9 @@ export class AuthController {
             address: address || null,
             city: city || null,
             pincode: pincode || null,
+            experienceYears: typeof experienceYears === 'number' ? experienceYears : null,
+            latitude: typeof latitude === 'number' ? latitude : null,
+            longitude: typeof longitude === 'number' ? longitude : null,
             profilePhotoUrl: logoUri || null,
             activeTheme: activeTheme || 'signature',
             themeMode: themeMode || 'dark',
@@ -349,6 +346,9 @@ export class AuthController {
               address: address || null,
               city: city || null,
               pincode: pincode || null,
+              ...(experienceYears !== undefined ? { experienceYears } : {}),
+              ...(latitude !== undefined ? { latitude } : {}),
+              ...(longitude !== undefined ? { longitude } : {}),
               profilePhotoUrl: logoUri || null,
               activeTheme: activeTheme || 'signature',
               themeMode: themeMode || 'dark',
@@ -509,6 +509,9 @@ export class AuthController {
             ...(d.city !== undefined ? { city: d.city || null } : {}),
             ...(d.address !== undefined ? { address: d.address || null } : {}),
             ...(d.pincode !== undefined ? { pincode: d.pincode || null } : {}),
+            ...(d.experienceYears !== undefined ? { experienceYears: d.experienceYears } : {}),
+            ...(d.latitude !== undefined ? { latitude: d.latitude } : {}),
+            ...(d.longitude !== undefined ? { longitude: d.longitude } : {}),
             ...(d.phone !== undefined ? { phone: d.phone } : {}),
             ...(d.logoUri !== undefined ? { profilePhotoUrl: d.logoUri || null } : {}),
             ...(d.activeTheme !== undefined ? { activeTheme: d.activeTheme } : {}),

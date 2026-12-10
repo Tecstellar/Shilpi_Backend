@@ -15,11 +15,19 @@ export interface AuthenticatedUser {
   purpose?: string;
 }
 
+export interface AuthenticatedCustomer {
+  customerId: string;
+  phone: string;
+  scope: 'customer';
+  jti?: string;
+}
+
 declare global {
   namespace Express {
     interface Request {
       user?: AuthenticatedUser;
       beauticianId?: string;
+      customer?: AuthenticatedCustomer;
     }
   }
 }
@@ -123,6 +131,76 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     res.status(401).json({
       success: false,
       error: { code: 'TOKEN_INVALID', message: 'Invalid or expired authentication token.' },
+    });
+  }
+};
+
+/**
+ * Authenticate an end-customer JWT issued by CustomerAuthController.
+ */
+export const authenticateCustomerToken = async (req: Request, res: Response, next: NextFunction) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+  if (!token) {
+    res.status(401).json({
+      success: false,
+      error: { code: 'TOKEN_MISSING', message: 'Customer authentication token is required.' },
+    });
+    return;
+  }
+
+  try {
+    const decoded = jwt.verify(token, config.jwt.secret, {
+      algorithms: ['HS256'],
+    }) as AuthenticatedCustomer;
+
+    if (decoded?.scope !== 'customer' || !decoded?.customerId || !isValidUuid(decoded.customerId)) {
+      res.status(401).json({
+        success: false,
+        error: { code: 'TOKEN_INVALID', message: 'Invalid customer authentication token.' },
+      });
+      return;
+    }
+
+    if (decoded.jti) {
+      const revoked = await prisma.revokedAccessToken.findUnique({
+        where: { jti: decoded.jti },
+        select: { jti: true },
+      });
+      if (revoked) {
+        res.status(401).json({
+          success: false,
+          error: { code: 'TOKEN_REVOKED', message: 'Customer session has been logged out. Please sign in again.' },
+        });
+        return;
+      }
+    }
+
+    const customer = await prisma.customerAccount.findUnique({
+      where: { id: decoded.customerId },
+      select: { id: true, phone: true },
+    });
+
+    if (!customer) {
+      res.status(401).json({
+        success: false,
+        error: { code: 'CUSTOMER_NOT_FOUND', message: 'Customer account no longer exists.' },
+      });
+      return;
+    }
+
+    req.customer = {
+      customerId: customer.id,
+      phone: customer.phone,
+      scope: 'customer',
+      jti: decoded.jti,
+    };
+    next();
+  } catch {
+    res.status(401).json({
+      success: false,
+      error: { code: 'TOKEN_INVALID', message: 'Invalid or expired customer authentication token.' },
     });
   }
 };

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { AuthController } from '../controllers/authController.js';
+import { CustomerAuthController } from '../controllers/customerAuthController.js';
 import { QrPairingController } from '../controllers/qrPairingController.js';
 import { BookingController } from '../controllers/bookingController.js';
 import { ClientController } from '../controllers/clientController.js';
@@ -15,7 +16,7 @@ import { ConsoleOperationsController } from '../controllers/consoleOperationsCon
 import { TelemetryController } from '../controllers/telemetryController.js';
 import { SubscriptionController } from '../controllers/subscriptionController.js';
 import { EngagementController } from '../controllers/engagementController.js';
-import { authenticateToken, authenticateAdmin } from '../middleware/authMiddleware.js';
+import { authenticateToken, authenticateCustomerToken, authenticateAdmin } from '../middleware/authMiddleware.js';
 import { createRateLimiter } from '../middleware/rateLimitMiddleware.js';
 
 const otpSendLimiter = createRateLimiter({
@@ -99,6 +100,14 @@ v1Router.post('/auth/logout', authActionLimiter, AuthController.logout);
 v1Router.get('/auth/me', authenticateToken, AuthController.me);
 v1Router.patch('/auth/me', authenticateToken, AuthController.updateMe);
 v1Router.delete('/auth/account', authenticateToken, AuthController.deleteAccount);
+
+// 2.1 Customer Discovery Accounts ("I'm looking for a beautician")
+v1Router.post('/customer-auth/otp/send', otpSendLimiter, CustomerAuthController.sendOtp);
+v1Router.post('/customer-auth/otp/verify', authActionLimiter, CustomerAuthController.verifyOtp);
+v1Router.post('/customer-auth/register', authActionLimiter, CustomerAuthController.register);
+v1Router.get('/customer-auth/me', authenticateCustomerToken, CustomerAuthController.me);
+v1Router.patch('/customer-auth/me', authenticateCustomerToken, CustomerAuthController.updateMe);
+v1Router.post('/customer-auth/logout', authenticateCustomerToken, CustomerAuthController.logout);
 
 // 3. WhatsApp-Style Web Terminal QR Pairing (Authorized by Mobile)
 v1Router.post('/auth/qr/session', qrPublicLimiter, QrPairingController.createSession);
